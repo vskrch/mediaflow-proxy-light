@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mediaflow-proxy-light — Heroku Architecture</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .arch-node {
+      cursor: pointer;
+      transition: transform 0.14s ease, filter 0.14s ease, stroke-width 0.14s ease;
+    }
+    .arch-node:hover rect.node-box {
+      stroke-width: 2.2;
+      filter: brightness(1.06);
+    }
+    .arch-node.selected rect.node-box {
+      stroke: var(--primary);
+      stroke-width: 2.6;
+    }
+    .flow-dash {
+      stroke-dasharray: 6 5;
+      animation: dashmove 22s linear infinite;
+    }
+    @keyframes dashmove {
+      from { stroke-dashoffset: 0; }
+      to { stroke-dashoffset: -220; }
+    }
+    .tab-btn {
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-4 sm:p-6 m-0">
+  <div class="max-w-6xl mx-auto space-y-5 min-w-0">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div class="min-w-0 space-y-1.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-lg sm:text-xl font-semibold tracking-tight text-[var(--foreground)]">
+            mediaflow-proxy-light · Heroku Architecture
+          </h1>
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--card-border)]">
+            <span class="w-2 h-2 rounded-full bg-[var(--success)]"></span>
+            Container Deploy (Active)
+          </span>
+        </div>
+        <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+          Heroku app <code class="font-mono text-[var(--code-foreground)]">agile-fjord-40325</code> running upstream Rust release
+          <code class="font-mono text-[var(--code-foreground)]">v1.1.1</code> (<code class="font-mono text-[var(--code-foreground)]">linux/amd64</code>) in an
+          <code class="font-mono text-[var(--code-foreground)]">ubuntu:22.04</code> web dyno. Click any diagram node to inspect files, config, and caveats.
+        </p>
+      </div>
+
+      <!-- Quick KPI pills -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4 gap-2 shrink-0 text-xs">
+        <div class="px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+          <div class="text-[var(--muted-foreground)]">Runtime</div>
+          <div class="font-semibold text-[var(--foreground)]">Actix-web (Rust)</div>
+        </div>
+        <div class="px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+          <div class="text-[var(--muted-foreground)]">TLS Outbound</div>
+          <div class="font-semibold text-[var(--foreground)]">rustls + BoringSSL</div>
+        </div>
+        <div class="px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+          <div class="text-[var(--muted-foreground)]">State / Cache</div>
+          <div class="font-semibold text-[var(--foreground)]">In-Memory (moka)</div>
+        </div>
+        <div class="px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+          <div class="text-[var(--muted-foreground)]">Bind Port</div>
+          <div class="font-semibold font-mono text-[var(--foreground)]">0.0.0.0:$PORT</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- View Tabs -->
+    <nav class="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 border-b border-[var(--card-border)]" role="tablist">
+      <button data-tab="runtime" class="tab-btn whitespace-nowrap px-3.5 py-2 rounded-t-lg text-xs sm:text-sm font-medium border-b-2 border-[var(--primary)] text-[var(--foreground)] bg-[var(--card)]">
+        Runtime Architecture
+      </button>
+      <button data-tab="cicd" class="tab-btn whitespace-nowrap px-3.5 py-2 rounded-t-lg text-xs sm:text-sm font-medium border-b-2 border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+        CI/CD &amp; Container Deploy
+      </button>
+      <button data-tab="auth" class="tab-btn whitespace-nowrap px-3.5 py-2 rounded-t-lg text-xs sm:text-sm font-medium border-b-2 border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+        Auth &amp; Request Flow
+      </button>
+      <button data-tab="features" class="tab-btn whitespace-nowrap px-3.5 py-2 rounded-t-lg text-xs sm:text-sm font-medium border-b-2 border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+        Features &amp; Heroku Caveats
+      </button>
+    </nav>
+
+    <!-- ==================== TAB 1: RUNTIME ARCHITECTURE ==================== -->
+    <section id="tab-runtime" class="space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 sm:p-4 space-y-3">
+        <!-- Legend -->
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] pb-2 border-b border-[var(--card-border)]">
+          <div class="flex flex-wrap items-center gap-4">
+            <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)] inline-block"></span> Media / HTTP flow</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-3)] inline-block"></span> Cache / Prefetch</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--warning)] inline-block"></span> Needs external config / inactive</span>
+          </div>
+          <span class="font-mono text-[var(--muted-foreground)]">Select any box for details ↓</span>
+        </div>
+
+        <!-- Scrollable SVG container -->
+        <div class="w-full overflow-x-auto">
+          <svg viewBox="0 0 1120 650" class="w-full min-w-[820px] h-auto select-none" aria-label="Runtime Architecture on Heroku">
+            <defs>
+              <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-1)" />
+              </marker>
+              <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)" />
+              </marker>
+              <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warning)" />
+              </marker>
+              <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+              </marker>
+            </defs>
+
+            <!-- Zone: External Clients -->
+            <rect x="14" y="20" width="160" height="610" rx="12" fill="var(--background)" stroke="var(--card-border)" stroke-width="1.2" />
+            <text x="94" y="42" text-anchor="middle" font-size="12" font-weight="600" fill="var(--muted-foreground)">CLIENTS</text>
+
+            <!-- Zone: Heroku Cloud -->
+            <rect x="204" y="20" width="690" height="610" rx="14" fill="var(--background)" stroke="var(--primary)" stroke-width="1.6" stroke-dasharray="7 4" />
+            <text x="224" y="44" font-size="12" font-weight="700" fill="var(--primary)">HEROKU PLATFORM · agile-fjord-40325</text>
+            <text x="876" y="44" text-anchor="end" font-size="12" fill="var(--muted-foreground)">Container Stack · linux/amd64</text>
+
+            <!-- Sub-zone: Web Dyno -->
+            <rect x="330" y="62" width="546" height="552" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="348" y="84" font-size="12" font-weight="700" fill="var(--foreground)">web dyno · ubuntu:22.04 · /app/mediaflow-proxy-light (v1.1.1)</text>
+            <text x="858" y="84" text-anchor="end" font-size="12" font-family="monospace" fill="var(--muted-foreground)">0.0.0.0:$PORT</text>
+
+            <!-- Zone: Upstream Origins -->
+            <rect x="924" y="20" width="182" height="610" rx="12" fill="var(--background)" stroke="var(--card-border)" stroke-width="1.2" />
+            <text x="1015" y="42" text-anchor="middle" font-size="12" font-weight="600" fill="var(--muted-foreground)">UPSTREAMS &amp; APIs</text>
+
+            <!-- ========== EDGES (drawn behind nodes) ========== -->
+            <!-- Clients -> Heroku Router -->
+            <path d="M 162 128 C 190 128, 190 255, 218 255" fill="none" stroke="var(--chart-1)" stroke-width="1.8" marker-end="url(#arrowBlue)" />
+            <path d="M 162 248 C 188 248, 192 265, 218 265" fill="none" stroke="var(--chart-1)" stroke-width="1.8" marker-end="url(#arrowBlue)" />
+            <path d="M 162 368 C 188 368, 192 280, 218 280" fill="none" stroke="var(--chart-1)" stroke-width="1.8" marker-end="url(#arrowBlue)" />
+            <path d="M 162 488 C 192 488, 190 295, 218 295" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+
+            <!-- Router -> Middleware -->
+            <path d="M 312 275 L 348 275" fill="none" stroke="var(--chart-1)" stroke-width="2.2" marker-end="url(#arrowBlue)" />
+            <text x="330" y="264" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">HTTP</text>
+
+            <!-- Config -> Middleware/Server -->
+            <path d="M 412 162 L 412 192" fill="none" stroke="var(--muted-foreground)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowMuted)" />
+
+            <!-- Middleware -> Route Modules -->
+            <path d="M 476 240 C 498 240, 496 142, 518 142" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 476 254 C 498 254, 496 206, 518 206" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 476 268 L 518 268" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 476 286 C 498 286, 496 332, 518 332" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 476 300 C 498 300, 496 396, 518 396" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 476 312 C 496 312, 496 460, 518 460" fill="none" stroke="var(--warning)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowAmber)" />
+            <path d="M 476 322 C 496 322, 496 524, 518 524" fill="none" stroke="var(--warning)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowAmber)" />
+
+            <!-- Middleware -> Local Web UI -->
+            <path d="M 412 362 L 412 402" fill="none" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arrowMuted)" />
+
+            <!-- HLS/MPD/EPG -> In-memory Cache -->
+            <path d="M 602 168 L 602 558" fill="none" stroke="var(--chart-3)" stroke-width="1.1" stroke-dasharray="3 4" opacity="0.55" />
+            <path d="M 684 142 C 708 142, 712 200, 730 200" fill="none" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+            <path d="M 684 206 L 730 212" fill="none" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+            <path d="M 684 268 L 730 226" fill="none" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+            <path d="M 684 396 C 708 396, 712 246, 730 246" fill="none" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+            <!-- Extractor -> rquest -->
+            <path d="M 684 332 L 730 332" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <!-- Cache links -->
+            <path d="M 792 480 L 792 544" fill="none" stroke="var(--chart-3)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowGreen)" opacity="0" />
+            <path d="M 684 156 C 718 156, 704 510, 730 510" fill="none" stroke="var(--chart-3)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrowGreen)" />
+            <path d="M 684 220 C 714 220, 704 522, 730 522" fill="none" stroke="var(--chart-3)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrowGreen)" />
+            <path d="M 684 282 C 710 282, 704 534, 730 534" fill="none" stroke="var(--chart-3)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arrowGreen)" />
+
+            <!-- StreamManager -> Upstreams -->
+            <path d="M 858 212 C 892 212, 892 118, 938 118" fill="none" stroke="var(--chart-1)" stroke-width="1.7" class="flow-dash" marker-end="url(#arrowBlue)" />
+            <path d="M 858 228 C 896 228, 896 218, 938 218" fill="none" stroke="var(--chart-1)" stroke-width="1.6" marker-end="url(#arrowBlue)" />
+            <path d="M 858 244 C 892 244, 896 418, 938 418" fill="none" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrowBlue)" />
+            <!-- rquest -> Video Hosters -->
+            <path d="M 858 332 C 892 332, 892 318, 938 318" fill="none" stroke="var(--chart-1)" stroke-width="1.7" class="flow-dash" marker-end="url(#arrowBlue)" />
+            <!-- Telegram -> Telegram DCs -->
+            <path d="M 684 460 C 780 460, 882 512, 938 512" fill="none" stroke="var(--warning)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowAmber)" />
+            <!-- Startup IP detect -->
+            <path d="M 476 128 C 660 66, 870 578, 938 578" fill="none" stroke="var(--muted-foreground)" stroke-width="1.1" stroke-dasharray="3 4" opacity="0.6" marker-end="url(#arrowMuted)" />
+
+            <!-- ========== CLIENT NODES ========== -->
+            <g class="arch-node" data-node="clients">
+              <rect class="node-box" x="28" y="96" width="134" height="64" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="95" y="122" text-anchor="middle" font-size="13" font-weight="600" fill="var(--foreground)">Stremio /</text>
+              <text x="95" y="140" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">MediaFusion</text>
+            </g>
+            <g class="arch-node" data-node="clients">
+              <rect class="node-box" x="28" y="216" width="134" height="64" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="95" y="242" text-anchor="middle" font-size="13" font-weight="600" fill="var(--foreground)">IPTV Players</text>
+              <text x="95" y="260" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">TiviMate / mpv</text>
+            </g>
+            <g class="arch-node" data-node="clients">
+              <rect class="node-box" x="28" y="336" width="134" height="64" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="95" y="362" text-anchor="middle" font-size="13" font-weight="600" fill="var(--foreground)">Channels DVR</text>
+              <text x="95" y="380" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Plex / Jellyfin</text>
+            </g>
+            <g class="arch-node" data-node="webui">
+              <rect class="node-box" x="28" y="456" width="134" height="64" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="95" y="482" text-anchor="middle" font-size="13" font-weight="600" fill="var(--foreground)">Web Browser</text>
+              <text x="95" y="500" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">UI &amp; URL Gen</text>
+            </g>
+
+            <!-- ========== HEROKU ROUTER ========== -->
+            <g class="arch-node" data-node="router">
+              <rect class="node-box" x="218" y="205" width="94" height="140" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.6" />
+              <text x="265" y="242" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Heroku</text>
+              <text x="265" y="260" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Router</text>
+              <text x="265" y="286" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">HTTPS</text>
+              <text x="265" y="304" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">TLS term</text>
+              <text x="265" y="324" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--chart-2)">→ $PORT</text>
+            </g>
+
+            <!-- ========== CONFIG & STARTUP ========== -->
+            <g class="arch-node" data-node="config">
+              <rect class="node-box" x="348" y="102" width="128" height="60" rx="8" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="412" y="126" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Config &amp; Startup</text>
+              <text x="412" y="144" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">APP__* &gt; config.toml</text>
+            </g>
+
+            <!-- ========== MIDDLEWARE STACK ========== -->
+            <g class="arch-node selected" data-node="middleware">
+              <rect class="node-box" x="348" y="192" width="128" height="170" rx="10" fill="var(--background)" stroke="var(--primary)" stroke-width="2" />
+              <text x="412" y="216" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Middleware</text>
+              <rect x="360" y="228" width="104" height="28" rx="5" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="412" y="247" text-anchor="middle" font-size="12" fill="var(--foreground)">CORS (perm.)</text>
+              <rect x="360" y="264" width="104" height="28" rx="5" fill="var(--card)" stroke="var(--card-border)" />
+              <text x="412" y="283" text-anchor="middle" font-size="12" fill="var(--foreground)">Logger (no gzip)</text>
+              <rect x="360" y="300" width="104" height="48" rx="5" fill="var(--card)" stroke="var(--primary)" stroke-width="1.2" />
+              <text x="412" y="320" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">AuthMiddleware</text>
+              <text x="412" y="338" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">AES / password</text>
+            </g>
+
+            <!-- ========== WEB UI & OPS ========== -->
+            <g class="arch-node" data-node="webui">
+              <rect class="node-box" x="348" y="402" width="128" height="118" rx="8" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="412" y="426" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Web UI &amp; Ops</text>
+              <text x="412" y="446" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">rust-embed static/</text>
+              <text x="412" y="466" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--code-foreground)">/health · /metrics</text>
+              <text x="412" y="486" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--code-foreground)">/generate_url</text>
+              <text x="412" y="506" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--code-foreground)">/speedtest</text>
+            </g>
+
+            <!-- Missing/disabled note box -->
+            <g class="arch-node" data-node="disabled">
+              <rect class="node-box" x="348" y="540" width="128" height="58" rx="8" fill="var(--background)" stroke="var(--warning)" stroke-width="1.2" stroke-dasharray="4 3" />
+              <text x="412" y="564" text-anchor="middle" font-size="12" font-weight="600" fill="var(--warning)">Not in Container</text>
+              <text x="412" y="582" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Redis · ffmpeg · FFI</text>
+            </g>
+
+            <!-- ========== ROUTE MODULES ========== -->
+            <g class="arch-node" data-node="hls">
+              <rect class="node-box" x="518" y="116" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="601" y="138" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">HLS Proxy</text>
+              <text x="601" y="156" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">/proxy/hls/*</text>
+            </g>
+
+            <g class="arch-node" data-node="mpd">
+              <rect class="node-box" x="518" y="180" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="601" y="202" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">DASH / MPD + DRM</text>
+              <text x="601" y="220" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">/proxy/mpd/*</text>
+            </g>
+
+            <g class="arch-node" data-node="generic">
+              <rect class="node-box" x="518" y="244" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="601" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Stream / Forward / EPG</text>
+              <text x="601" y="284" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">/proxy/{stream,fwd,epg}</text>
+            </g>
+
+            <g class="arch-node" data-node="extractor">
+              <rect class="node-box" x="518" y="308" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="601" y="330" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">24 Host Extractors</text>
+              <text x="601" y="348" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">/extractor/video</text>
+            </g>
+
+            <g class="arch-node" data-node="xtream">
+              <rect class="node-box" x="518" y="372" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.4" />
+              <text x="601" y="394" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Xtream Codes API</text>
+              <text x="601" y="412" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">/live · /movie · /series</text>
+            </g>
+
+            <g class="arch-node" data-node="telegram">
+              <rect class="node-box" x="518" y="436" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--warning)" stroke-width="1.3" stroke-dasharray="4 3" />
+              <text x="601" y="458" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Telegram MTProto</text>
+              <text x="601" y="476" text-anchor="middle" font-size="12" fill="var(--warning)">needs api_id / session</text>
+            </g>
+
+            <g class="arch-node" data-node="acestream">
+              <rect class="node-box" x="518" y="500" width="166" height="52" rx="8" fill="var(--background)" stroke="var(--warning)" stroke-width="1.3" stroke-dasharray="4 3" />
+              <text x="601" y="522" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">Acestream Proxy</text>
+              <text x="601" y="540" text-anchor="middle" font-size="12" fill="var(--warning)">needs localhost:6878</text>
+            </g>
+
+            <!-- ========== EGRESS & CACHE ========== -->
+            <g class="arch-node" data-node="stream_mgr">
+              <rect class="node-box" x="730" y="160" width="128" height="122" rx="9" fill="var(--background)" stroke="var(--chart-1)" stroke-width="1.5" />
+              <text x="794" y="184" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">StreamManager</text>
+              <text x="794" y="204" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">reqwest (rustls)</text>
+              <text x="794" y="222" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">per-thread pools</text>
+              <text x="794" y="240" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">10/host sem.</text>
+              <text x="794" y="258" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">100 idle / 90s</text>
+              <text x="794" y="274" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">SOCKS/HTTP route</text>
+            </g>
+
+            <g class="arch-node" data-node="rquest">
+              <rect class="node-box" x="730" y="302" width="128" height="66" rx="9" fill="var(--background)" stroke="var(--chart-5)" stroke-width="1.5" />
+              <text x="794" y="326" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">rquest Client</text>
+              <text x="794" y="344" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">BoringSSL Chrome</text>
+              <text x="794" y="360" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">JA3 impersonation</text>
+            </g>
+
+            <g class="arch-node" data-node="cache">
+              <rect class="node-box" x="730" y="458" width="128" height="140" rx="9" fill="var(--background)" stroke="var(--chart-3)" stroke-width="1.5" />
+              <text x="794" y="482" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">In-Memory State</text>
+              <text x="794" y="502" text-anchor="middle" font-size="12" fill="var(--chart-3)">moka LocalCache</text>
+              <text x="794" y="520" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">HLS prebuffer (5)</text>
+              <text x="794" y="538" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">MPD 200 · 30s</text>
+              <text x="794" y="556" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">EPG 50 · 3600s</text>
+              <text x="794" y="574" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">DRM keys · 3600s</text>
+              <text x="794" y="590" text-anchor="middle" font-size="12" fill="var(--warning)">ephemeral RAM</text>
+            </g>
+
+            <!-- ========== UPSTREAM NODES ========== -->
+            <g class="arch-node" data-node="upstreams">
+              <rect class="node-box" x="938" y="84" width="154" height="68" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="1015" y="112" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">HLS / DASH CDNs</text>
+              <text x="1015" y="130" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ClearKey / segments</text>
+            </g>
+
+            <g class="arch-node" data-node="upstreams">
+              <rect class="node-box" x="938" y="184" width="154" height="68" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="1015" y="212" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">IPTV &amp; EPG</text>
+              <text x="1015" y="230" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Xtream / XMLTV</text>
+            </g>
+
+            <g class="arch-node" data-node="rquest">
+              <rect class="node-box" x="938" y="284" width="154" height="68" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="1015" y="312" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">24 Video Hosters</text>
+              <text x="1015" y="330" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">VixCloud / VOE / etc.</text>
+            </g>
+
+            <g class="arch-node" data-node="generic">
+              <rect class="node-box" x="938" y="384" width="154" height="68" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" />
+              <text x="1015" y="412" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">Debrid / HTTP APIs</text>
+              <text x="1015" y="430" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">/proxy/forward</text>
+            </g>
+
+            <g class="arch-node" data-node="telegram">
+              <rect class="node-box" x="938" y="484" width="154" height="56" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.2" stroke-dasharray="4 3" />
+              <text x="1015" y="510" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">Telegram DCs</text>
+              <text x="1015" y="528" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">MTProto (optional)</text>
+            </g>
+
+            <g class="arch-node" data-node="config">
+              <rect class="node-box" x="938" y="556" width="154" height="46" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="1015" y="584" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ipify / checkip (boot)</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Node Inspector Panel -->
+      <div id="inspector" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 mb-3">
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 id="insp-title" class="text-base font-semibold text-[var(--foreground)]">Middleware Stack</h2>
+              <span id="insp-badge" class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--card-border)]">Core</span>
+            </div>
+            <p id="insp-files" class="text-xs font-mono text-[var(--code-foreground)] mt-1">src/main.rs · src/auth/middleware.rs</p>
+          </div>
+          <span class="text-xs text-[var(--muted-foreground)] shrink-0">Click any box above to update</span>
+        </div>
+        <p id="insp-desc" class="text-sm text-[var(--foreground)] leading-relaxed"></p>
+        <ul id="insp-points" class="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs text-[var(--muted-foreground)]"></ul>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: CI/CD & CONTAINER DEPLOY ==================== -->
+    <section id="tab-cicd" class="hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+          <div>
+            <h2 class="text-base font-semibold text-[var(--foreground)]">Active Container Deployment Pipeline</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Defined in <code class="font-mono text-[var(--code-foreground)]">.github/workflows/heroku-deploy.yml</code> &amp; <code class="font-mono text-[var(--code-foreground)]">Dockerfile.heroku</code> (commits <code class="font-mono">b99a287 → f36b405</code>).</p>
+          </div>
+          <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--warning)] border border-[var(--card-border)]">Manual release step at end</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg viewBox="0 0 1060 290" class="w-full min-w-[760px] h-auto select-none" aria-label="CI/CD pipeline to Heroku Container Registry">
+            <defs>
+              <marker id="arrCi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-1)" />
+              </marker>
+              <marker id="arrWarn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warning)" />
+              </marker>
+            </defs>
+
+            <!-- Connectors -->
+            <path d="M 164 110 L 198 110" fill="none" stroke="var(--chart-1)" stroke-width="2" marker-end="url(#arrCi)" />
+            <path d="M 380 110 L 414 110" fill="none" stroke="var(--chart-1)" stroke-width="2" marker-end="url(#arrCi)" />
+            <path d="M 596 110 L 630 110" fill="none" stroke="var(--chart-1)" stroke-width="2" marker-end="url(#arrCi)" />
+            <path d="M 812 110 L 846 110" fill="none" stroke="var(--warning)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrWarn)" />
+
+            <!-- Upstream release arrow down -->
+            <path d="M 289 214 L 289 164" fill="none" stroke="var(--chart-4)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrCi)" />
+            <path d="M 505 214 L 505 164" fill="none" stroke="var(--muted-foreground)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrCi)" />
+
+            <!-- Step 1 -->
+            <rect x="14" y="58" width="150" height="104" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="89" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="var(--chart-1)">1. TRIGGER</text>
+            <text x="89" y="108" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">push → main</text>
+            <text x="89" y="128" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">or manual dispatch</text>
+            <text x="89" y="146" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">v1.1.1 default</text>
+
+            <!-- Step 2 -->
+            <rect x="200" y="58" width="180" height="104" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="290" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="var(--chart-1)">2. STAGE 1 (alpine:3.21)</text>
+            <text x="290" y="108" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">curl GitHub Release</text>
+            <text x="290" y="128" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">pre-built x86_64 bin</text>
+            <text x="290" y="146" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">no cargo compile</text>
+
+            <!-- Step 3 -->
+            <rect x="416" y="58" width="180" height="104" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.5" />
+            <text x="506" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="var(--chart-1)">3. STAGE 2 (ubuntu:22.04)</text>
+            <text x="506" y="108" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">Package /app</text>
+            <text x="506" y="128" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">ca-certs + binary</text>
+            <text x="506" y="146" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">provenance/sbom=false</text>
+
+            <!-- Step 4 -->
+            <rect x="632" y="58" width="180" height="104" rx="10" fill="var(--background)" stroke="var(--chart-2)" stroke-width="1.6" />
+            <text x="722" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="var(--chart-2)">4. HEROKU REGISTRY</text>
+            <text x="722" y="108" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">docker push :latest</text>
+            <text x="722" y="128" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">agile-fjord-40325/web</text>
+            <text x="722" y="146" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">secrets.HEROKU_API_KEY</text>
+
+            <!-- Step 5 -->
+            <rect x="848" y="58" width="198" height="104" rx="10" fill="var(--background)" stroke="var(--warning)" stroke-width="1.6" stroke-dasharray="5 3" />
+            <text x="947" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="var(--warning)">5. MANUAL RELEASE</text>
+            <text x="947" y="108" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">container:release web</text>
+            <text x="947" y="128" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">APP__SERVER__PORT=$PORT</text>
+            <text x="947" y="146" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">starts web dyno</text>
+
+            <!-- Source boxes -->
+            <rect x="190" y="216" width="200" height="54" rx="8" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.3" />
+            <text x="290" y="239" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">mhdzumair/MediaFlow-Proxy-Light</text>
+            <text x="290" y="257" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">releases/download/1.1.1</text>
+
+            <rect x="416" y="216" width="180" height="54" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.3" />
+            <text x="506" y="239" text-anchor="middle" font-size="12" font-weight="600" fill="var(--foreground)">config-example.toml</text>
+            <text x="506" y="257" text-anchor="middle" font-size="12" font-family="monospace" fill="var(--muted-foreground)">→ /app/config.toml</text>
+          </svg>
+        </div>
+
+        <!-- Comparison: Active vs Legacy Buildpack -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+          <div class="p-4 rounded-lg bg-[var(--background)] border border-[var(--success)]/50 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold uppercase tracking-wide text-[var(--success)]">Active: Container Registry</span>
+              <code class="text-xs font-mono text-[var(--muted-foreground)]">Dockerfile.heroku</code>
+            </div>
+            <ul class="text-xs text-[var(--muted-foreground)] space-y-1.5 list-disc list-inside">
+              <li>Why it replaced the buildpack: <code class="font-mono">boring-sys2</code> (from <code class="font-mono">rquest</code>) needed system <code class="font-mono">cmake/libclang/ninja</code> that broke Heroku Rust buildpack builds.</li>
+              <li>Pulls pre-built upstream <code class="font-mono">1.1.1</code> binary — includes full default features (including <code class="font-mono">extractors</code> + <code class="font-mono">rquest</code>).</li>
+              <li>Uses shell <code class="font-mono">CMD APP__SERVER__PORT=$PORT /app/mediaflow-proxy-light</code> (commit <code class="font-mono">f36b405</code>) so Heroku's runtime <code class="font-mono">$PORT</code> is expanded.</li>
+              <li>Workflow stops after pushing image; operator runs <code class="font-mono">heroku container:release web --app agile-fjord-40325</code>.</li>
+            </ul>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[var(--background)] border border-[var(--card-border)] space-y-2 opacity-90">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">Earlier / Unused Files in Repo</span>
+              <code class="text-xs font-mono text-[var(--muted-foreground)]">Procfile · app.json</code>
+            </div>
+            <ul class="text-xs text-[var(--muted-foreground)] space-y-1.5 list-disc list-inside">
+              <li><code class="font-mono">Procfile</code>, <code class="font-mono">app.json</code>, and <code class="font-mono">heroku-deploy.sh</code> describe the older <code class="font-mono">emk/heroku-buildpack-rust</code> setup on <code class="font-mono">heroku-24</code>.</li>
+              <li>Targeted <code class="font-mono">size: "eco"</code>, <code class="font-mono">quantity: 1</code>, <code class="font-mono">APP__SERVER__WORKERS=1</code>, and <code class="font-mono">APP__HLS__PREBUFFER_SEGMENTS=3</code>.</li>
+              <li>Not executed by the current container CI workflow — local repo Rust changes are also <strong>not</strong> compiled into the deployed image because <code class="font-mono">Dockerfile.heroku</code> downloads upstream <code class="font-mono">1.1.1</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: AUTH & REQUEST FLOW ==================== -->
+    <section id="tab-auth" class="hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 class="text-base font-semibold text-[var(--foreground)]">AuthMiddleware Decision Flow</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Every incoming request passes through <code class="font-mono text-[var(--code-foreground)]">src/auth/middleware.rs</code> after <code class="font-mono">Cors::permissive()</code> and <code class="font-mono">Logger</code>.</p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div class="p-3.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)] space-y-2">
+            <div class="font-semibold text-[var(--chart-3)]">1. Open / Static Routes</div>
+            <p class="text-[var(--muted-foreground)]">Pass straight through with no auth check:</p>
+            <ul class="font-mono text-[var(--code-foreground)] space-y-1">
+              <li>/health</li>
+              <li>/generate_url · /generate_urls</li>
+              <li>/proxy/generate_url</li>
+              <li>/speedtest · /playlist/builder</li>
+              <li>/ · *.html · *.js · *.css · *.png</li>
+            </ul>
+            <p class="text-[var(--muted-foreground)] pt-1 border-t border-[var(--card-border)]">URL-gen endpoints validate <code class="font-mono">api_password</code> in the JSON body instead.</p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)] space-y-2">
+            <div class="font-semibold text-[var(--chart-1)]">2. Encrypted Token Mode</div>
+            <p class="text-[var(--muted-foreground)]">Two Python-compatible formats:</p>
+            <ul class="font-mono text-[var(--code-foreground)] space-y-1">
+              <li>/_token_{enc}/proxy/...</li>
+              <li>/proxy/...?token={enc}</li>
+            </ul>
+            <p class="text-[var(--muted-foreground)]">Decrypted via AES-CBC using a key derived from <code class="font-mono">APP__AUTH__API_PASSWORD</code>. Checks optional <code class="font-mono">exp</code> and client <code class="font-mono">ip</code>, then rewrites the request URI + <code class="font-mono">match_info</code> to expose <code class="font-mono">d=</code>, <code class="font-mono">h_*</code>, <code class="font-mono">r_*</code>.</p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)] space-y-2">
+            <div class="font-semibold text-[var(--chart-2)]">3. Direct Password Mode</div>
+            <p class="text-[var(--muted-foreground)]">Query-string secret matching:</p>
+            <div class="font-mono text-[var(--code-foreground)]">?api_password=...&amp;d=...&amp;h_Referer=...</div>
+            <p class="text-[var(--muted-foreground)]">Populates <code class="font-mono">ProxyData</code> extension from <code class="font-mono">d=</code>/<code class="font-mono">url=</code>, <code class="font-mono">h_*</code> (upstream request headers), and <code class="font-mono">r_*</code> (response headers).</p>
+          </div>
+
+          <div class="p-3.5 rounded-lg bg-[var(--background)] border border-[var(--warning)]/60 space-y-2">
+            <div class="font-semibold text-[var(--warning)]">4. No-Auth Mode Guard</div>
+            <p class="text-[var(--muted-foreground)]">Only if <code class="font-mono">api_password</code> is empty string <code class="font-mono">""</code>:</p>
+            <ul class="text-[var(--muted-foreground)] space-y-1 list-disc list-inside">
+              <li>Requests with <code class="font-mono">/_token_</code> or <code class="font-mono">?token=</code> return an explicit <code class="font-mono">401</code> explaining misconfiguration.</li>
+              <li>Plain <code class="font-mono">?d=</code> requests pass through with a startup warning log.</li>
+            </ul>
+            <p class="text-[var(--warning)] pt-1 border-t border-[var(--card-border)]">Note: <code class="font-mono">config-example.toml</code> defaults to <code class="font-mono">"your-password"</code> unless overridden by Heroku Config Var.</p>
+          </div>
+        </div>
+
+        <div class="p-3.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)] text-xs space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">Route Registration Order Safeguard (<code class="font-mono text-[var(--code-foreground)]">src/main.rs</code>)</div>
+          <p class="text-[var(--muted-foreground)]">
+            Actix-web matches routes in registration order. Specific scopes (<code class="font-mono">/proxy/hls</code>, <code class="font-mono">/proxy/mpd</code>, <code class="font-mono">/proxy/telegram</code>, <code class="font-mono">/proxy/transcode</code>, <code class="font-mono">/proxy/acestream</code>, <code class="font-mono">/extractor</code>, <code class="font-mono">/proxy</code>) are registered <strong>before</strong> the Xtream 3-segment catch-all <code class="font-mono">/{username}/{password}/{stream_id}</code>, which also carries a <code class="font-mono">not_internal_prefix</code> guard rejecting <code class="font-mono">proxy</code>, <code class="font-mono">extractor</code>, <code class="font-mono">playlist</code>, <code class="font-mono">speedtest</code>, <code class="font-mono">health</code>, and <code class="font-mono">metrics</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: FEATURES & HEROKU CAVEATS ==================== -->
+    <section id="tab-features" class="hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- Feature Matrix -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+          <h2 class="text-base font-semibold text-[var(--foreground)]">Feature Status in Heroku Container</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs text-left border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--card-border)] text-[var(--muted-foreground)]">
+                  <th class="py-2 pr-3 font-medium">Module / Flag</th>
+                  <th class="py-2 pr-3 font-medium">Status</th>
+                  <th class="py-2 font-medium">Heroku Runtime Reality</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--card-border)]">
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">hls</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">M3U8 rewrite + in-memory prebuffer (5 segs default)</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">mpd + drm</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">DASH→HLS, ClearKey AES-CTR, 30s MPD cache</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">extractors</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">24 hosts via <code class="font-mono">rquest</code> (no Byparr URL set)</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">xtream</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Stateless IPTV live/VOD/series/timeshift/EPG</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">proxy / epg</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Byte-range stream, /forward relay, 1h EPG cache</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">web-ui</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--success)] font-medium">Active</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Embedded <code class="font-mono">static/</code> via <code class="font-mono">rust-embed</code></td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">telegram</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--warning)] font-medium">Idle</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Compiled in; requires <code class="font-mono">api_id</code>/<code class="font-mono">api_hash</code>/<code class="font-mono">session_string</code></td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">acestream</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--warning)] font-medium">Idle</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Expects local engine at <code class="font-mono">localhost:6878</code></td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">redis</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--muted-foreground)]">Off</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Not in default features; local moka cache only</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">transcode</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--muted-foreground)]">Off</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">Not in default features; no <code class="font-mono">ffmpeg</code> in image</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-3 font-mono text-[var(--code-foreground)]">ffi</td>
+                  <td class="py-2 pr-3"><span class="text-[var(--muted-foreground)]">Off</span></td>
+                  <td class="py-2 text-[var(--muted-foreground)]">iOS xcframework bridge only</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Operational Caveats -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+          <h2 class="text-base font-semibold text-[var(--foreground)]">Key Heroku Configuration Caveats</h2>
+          <div class="space-y-2.5 text-xs">
+            <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--warning)]/50">
+              <div class="font-semibold text-[var(--warning)]">1. Config defaults come from <code class="font-mono">config-example.toml</code></div>
+              <p class="text-[var(--muted-foreground)] mt-1"><code class="font-mono">Dockerfile.heroku</code> copies <code class="font-mono">config-example.toml</code> → <code class="font-mono">/app/config.toml</code>. Without Heroku Config Vars overriding them: <code class="font-mono">workers = 4</code> (heavy for 1-vCPU Eco/Basic dynos; set <code class="font-mono">APP__SERVER__WORKERS=1</code>) and <code class="font-mono">api_password = "your-password"</code> (must override via <code class="font-mono">APP__AUTH__API_PASSWORD</code>).</p>
+            </div>
+
+            <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--warning)]/50">
+              <div class="font-semibold text-[var(--warning)]">2. Upstream binary drift from local repo</div>
+              <p class="text-[var(--muted-foreground)] mt-1"><code class="font-mono">Dockerfile.heroku</code> downloads <code class="font-mono">mhdzumair/MediaFlow-Proxy-Light</code> release <code class="font-mono">1.1.1</code> rather than compiling this repo's <code class="font-mono">src/</code>. Changes to Rust source files here won't appear in Heroku unless the Dockerfile builds from source or points to a new release tag.</p>
+            </div>
+
+            <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+              <div class="font-semibold text-[var(--foreground)]">3. Ephemeral dyno memory &amp; cycling</div>
+              <p class="text-[var(--muted-foreground)] mt-1">All caches (HLS prebuffer, MPD bytes, EPG XMLTV, DRM ClearKey, metrics, detected public IP) live in dyno RAM and reset on Eco sleep, restart, or release.</p>
+            </div>
+
+            <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+              <div class="font-semibold text-[var(--foreground)]">4. <code class="font-mono">RUST_LOG=info</code> precedence</div>
+              <p class="text-[var(--muted-foreground)] mt-1"><code class="font-mono">Dockerfile.heroku</code> sets <code class="font-mono">ENV RUST_LOG=info</code>. In <code class="font-mono">src/main.rs</code>, <code class="font-mono">RUST_LOG</code> overrides <code class="font-mono">APP__LOG_LEVEL</code> when non-empty.</p>
+            </div>
+
+            <div class="p-3 rounded-lg bg-[var(--background)] border border-[var(--card-border)]">
+              <div class="font-semibold text-[var(--foreground)]">5. Manual container release step</div>
+              <p class="text-[var(--muted-foreground)] mt-1">GitHub Actions pushes <code class="font-mono">registry.heroku.com/agile-fjord-40325/web:latest</code> and prints <code class="font-mono">heroku container:release web --app agile-fjord-40325</code> instead of activating the release automatically.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const NODE_DATA = {
+      clients: {
+        title: "Streaming Clients",
+        badge: "External",
+        files: "Compatible callers",
+        desc: "Stremio addons (e.g., MediaFusion configured with mediaflow_proxy_url), IPTV players (TiviMate, mpv), Channels DVR / Plex / Jellyfin, and browsers send HTTPS requests to https://agile-fjord-40325.herokuapp.com.",
+        points: [
+          "Passes either ?api_password=... or AES-CBC encrypted token",
+          "Supports range requests for VOD/seeking playback",
+          "Custom upstream headers forwarded via h_<Name> query params",
+          "Custom response headers injected via r_<Name> query params"
+        ]
+      },
+      router: {
+        title: "Heroku Routing Layer",
+        badge: "Platform",
+        files: "Dockerfile.heroku · Procfile",
+        desc: "Terminates public HTTPS TLS for *.herokuapp.com and forwards HTTP traffic to the web dyno on the dynamically assigned $PORT environment variable.",
+        points: [
+          "Startup CMD runs in shell: APP__SERVER__PORT=$PORT /app/mediaflow-proxy-light",
+          "Container exposes 8888 by default; $PORT overrides at runtime (commit f36b405)",
+          "Single web dyno formation (no worker dynos or add-ons defined)",
+          "Configures host 0.0.0.0 via /app/config.toml (config-example.toml)"
+        ]
+      },
+      config: {
+        title: "Config & Startup Bootstrap",
+        badge: "Init",
+        files: "src/config.rs · src/main.rs · config-example.toml",
+        desc: "Loads configuration in priority order: APP__* environment variables → CONFIG_PATH (/app/config.toml) → built-in defaults. On boot, auto-detects outbound public IP for {mediaflow_ip} substitution on /proxy/forward.",
+        points: [
+          "RUST_LOG=info is set in Dockerfile.heroku and overrides APP__LOG_LEVEL",
+          "config-example.toml defaults: workers=4, buffer_size=256KB, connect_timeout=30s",
+          "Queries api.ipify.org then checkip.amazonaws.com (5s timeout)",
+          "Warns loudly if api_password is empty (example TOML sets 'your-password')"
+        ]
+      },
+      middleware: {
+        title: "Actix-Web Middleware Stack",
+        badge: "Core",
+        files: "src/main.rs · src/auth/middleware.rs · src/auth/encryption.rs",
+        desc: "Wraps every route with permissive CORS, access logging, and AuthMiddleware. Intentionally omits Compress::default() so binary video/audio chunks stream without gzip buffering or wasted CPU.",
+        points: [
+          "Cors::permissive() allows cross-origin browser players & Web UI",
+          "Logger formats \"%a - \\\"%r\\\" %s\"",
+          "AuthMiddleware handles /_token_<enc>/..., ?token=..., ?api_password=...",
+          "Rewrites URI + match_info after token decryption so scoped routes match"
+        ]
+      },
+      hls: {
+        title: "HLS Proxy & Prebuffer",
+        badge: "Active",
+        files: "src/hls/handler.rs · src/hls/manifest.rs · src/hls/prebuffer.rs · src/hls/segment.rs",
+        desc: "Fetches M3U8 master/media playlists, rewrites segment & key URLs back through the proxy, and runs background prefetching via HlsPrebuffer for smooth playback.",
+        points: [
+          "Routes: /proxy/hls/manifest(.m3u8), /playlist(.m3u8), /segment(.ext)",
+          "Also supports /proxy/hls/key_proxy/manifest.m3u8",
+          "Default prebuffer: 5 segments ahead, 50 max prefetchers, 300s TTL",
+          "Uses m3u8-rs parser and streams raw bytes without re-compression"
+        ]
+      },
+      mpd: {
+        title: "DASH / MPD & ClearKey DRM",
+        badge: "Active",
+        files: "src/mpd/handler.rs · src/mpd/processor.rs · src/drm/cenc.rs · src/drm/clearkey.rs",
+        desc: "Parses DASH MPD manifests (quick-xml), converts them into HLS playlists on the fly, caches raw MPD XML to avoid redundant CDN hits on parallel audio/video track opens, and decrypts ClearKey CENC/AES-CTR media.",
+        points: [
+          "Routes: /proxy/mpd/manifest(.mpd/.m3u8), /playlist(.m3u8), /init(.mp4), /segment(.mp4/.ts)",
+          "MPD LocalCache: 200 entries, 30-second TTL",
+          "ClearKey key cache TTL default: 3600s",
+          "Live playlist depth default: 8 segments; fMP4 output by default"
+        ]
+      },
+      generic: {
+        title: "Generic Proxy, Forward & EPG",
+        badge: "Active",
+        files: "src/proxy/handler.rs · src/epg/handler.rs",
+        desc: "Provides direct byte-range HTTP(S) streaming, a transparent HTTP relay for debrid/API calls with {mediaflow_ip} substitution and private-IP SSRF guard, and a cached XMLTV EPG pass-through.",
+        points: [
+          "/proxy/stream & /proxy/stream/{filename} with Range header support",
+          "/proxy/forward accepts any HTTP method (50MB req / 10MB resp cap)",
+          "/proxy/epg caches XMLTV in EpgCache (50 entries, 3600s TTL, X-EPG-Cache header)",
+          "/proxy/ip returns detected public IP; /proxy/generate_url mints URLs"
+        ]
+      },
+      extractor: {
+        title: "Content Extractors (24 Hosts)",
+        badge: "Active",
+        files: "src/extractor/handler.rs · src/extractor/factory.rs · src/extractor/hosts/*.rs",
+        desc: "Resolves direct stream URLs from 24 video hosters (VixCloud, VOE, DoodStream, FileMoon, MixDrop, StreamWish, Vavoo, etc.) using HTML scraping and Chrome TLS fingerprint impersonation.",
+        points: [
+          "Route: /extractor/video(.ext)?host=<name>&d=<url>",
+          "Uses rquest (BoringSSL) to bypass JA3/Cloudflare checks",
+          "Optional Byparr/FlareSolverr fallback via extractor.byparr_url (unset)",
+          "Included because Dockerfile.heroku ships the upstream 1.1.1 release binary"
+        ]
+      },
+      xtream: {
+        title: "Xtream Codes IPTV Proxy",
+        badge: "Active",
+        files: "src/xtream/handler.rs · src/xtream/proxy.rs · src/xtream/auth.rs",
+        desc: "Stateless pass-through exposing Xtream Codes API endpoints for IPTV players covering live streams, VOD movies, series, timeshift/catch-up, M3U playlists, and XMLTV EPG.",
+        points: [
+          "Endpoints: /player_api.php, /xmltv.php, /get.php, /panel_api.php",
+          "Streams: /live/*, /movie/*, /series/*, /timeshift/*, /hls/*, /hlsr/*",
+          "Catch-all /{user}/{pass}/{id} registered last with not_internal_prefix guard",
+          "Reuses StreamManager pooling for upstream origin connections"
+        ]
+      },
+      telegram: {
+        title: "Telegram MTProto Proxy",
+        badge: "Compiled / Idle",
+        files: "src/telegram/handler.rs · src/telegram/session.rs · src/telegram/session_gen.rs",
+        desc: "Streams Telegram media via grammers-client MTProto with parallel DC chunk downloads and seeking. Compiled into the upstream 1.1.1 binary, but inactive unless Telegram credentials and a session string are supplied.",
+        points: [
+          "Routes: /proxy/telegram/stream, /info, /status, /session/{start,verify,2fa,cancel}",
+          "Default max_connections: 8 parallel DC connections",
+          "Requires APP__TELEGRAM__API_ID, API_HASH, SESSION_STRING",
+          "Includes os_info_stub crate patch in Cargo.toml for tiny footprint"
+        ]
+      },
+      acestream: {
+        title: "Acestream P2P Proxy",
+        badge: "Compiled / Idle",
+        files: "src/acestream/handler.rs · src/acestream/session.rs",
+        desc: "Multiplexes MPEG-TS or HLS output from a local Acestream HTTP engine. Compiled in, but the Heroku container does not bundle an Acestream engine (defaults to localhost:6878).",
+        points: [
+          "Routes: /proxy/acestream/manifest.m3u8, /stream, /segment.{ext}, /status",
+          "Default target: http://localhost:6878 (4 MB fan-out buffer)",
+          "Would need an external Acestream engine host via APP__ACESTREAM__HOST",
+          "Not usable out-of-the-box on standalone Heroku web dyno"
+        ]
+      },
+      webui: {
+        title: "Embedded Web UI & Ops",
+        badge: "Active",
+        files: "src/web_ui/handler.rs · src/playlist_builder/handler.rs · src/speedtest/handler.rs · src/metrics/mod.rs",
+        desc: "Serves static HTML/JS/PNG assets compiled straight into the Rust binary via rust-embed, plus helper utilities for generating encrypted URLs, building M3U playlists, running speedtests, health checks, and metrics.",
+        points: [
+          "Embedded assets: index.html, url_generator.html, playlist_builder.html, speedtest.html/js",
+          "Ops: GET /health → \"OK\", GET /metrics (Prometheus-style, unauthenticated)",
+          "Utils: POST /base64/encode, /base64/decode, GET /base64/check",
+          "Speedtest config & playlist builder routes exposed without URL auth"
+        ]
+      },
+      disabled: {
+        title: "Not Included in Heroku Container",
+        badge: "Disabled",
+        files: "Cargo.toml · Dockerfile.heroku",
+        desc: "Optional Cargo features excluded from default release builds (and external binaries not installed in ubuntu:22.04).",
+        points: [
+          "redis: disabled (no Heroku Redis add-on wired; moka LocalCache only)",
+          "transcode: disabled (and no ffmpeg installed in Dockerfile.heroku)",
+          "ffi: disabled (iOS static library xcframework target only)",
+          "tls-native: disabled (conflicts with rquest's BoringSSL symbols on Linux)"
+        ]
+      },
+      stream_mgr: {
+        title: "StreamManager (Outbound HTTP Pool)",
+        badge: "Egress",
+        files: "src/proxy/stream.rs · src/config.rs",
+        desc: "Manages pooled reqwest Clients using pure-Rust tls-rustls with Mozilla webpki roots bundled into the binary. Maintains per-worker-thread connection pools and per-host concurrency semaphores to keep latency low without capping live body stream duration.",
+        points: [
+          "Per-thread reqwest::Client eliminates lock contention across workers",
+          "No client-level total timeout (only connect + header send phase timed out)",
+          "Defaults: max_concurrent_per_host=10, pool_max_idle=100, idle_timeout=90s",
+          "Supports per-pattern ProxyRouter (HTTP/HTTPS/SOCKS4/5, verify_ssl)"
+        ]
+      },
+      rquest: {
+        title: "rquest Browser-Impersonating Client",
+        badge: "Egress",
+        files: "Cargo.toml · src/extractor/hosts/*.rs",
+        desc: "reqwest fork statically linked with BoringSSL to spoof Chrome TLS/JA3/JA4 fingerprints against Cloudflare- and bot-protected video hosting sites.",
+        points: [
+          "Used specifically by extractor hosts (e.g., DoodStream / playmogo.com)",
+          "Was the reason Heroku switched from Rust buildpack to Docker container",
+          "Coexists with rustls (main proxy) to avoid OpenSSL/BoringSSL symbol clashes"
+        ]
+      },
+      cache: {
+        title: "In-Memory State & Caches",
+        badge: "Ephemeral",
+        files: "src/cache/local.rs · src/hls/prebuffer.rs · src/metrics/mod.rs",
+        desc: "All caching and state live strictly inside the single dyno's memory using moka TTL caches and DashMap/atomics. Fast and zero-dependency, but cleared whenever Heroku cycles or sleeps the dyno.",
+        points: [
+          "HlsPrebuffer: 5 segments ahead, 50 prefetchers, 300s segment TTL",
+          "MPD bytes LocalCache: max 200 entries, 30s TTL",
+          "EPG XMLTV EpgCache: max 50 entries, 3600s TTL",
+          "DRM ClearKey cache TTL: 3600s; metrics counters reset on restart"
+        ]
+      },
+      upstreams: {
+        title: "Upstream Origins & Services",
+        badge: "External",
+        files: "Routed via StreamManager / rquest",
+        desc: "External media CDNs, IPTV/Xtream providers, XMLTV EPG servers, debrid APIs, and video hosters fetched outbound from Heroku's US/EU egress IPs.",
+        points: [
+          "Raw media streams forwarded directly without buffering or re-encoding",
+          "Some CDNs may rate-limit or geoblock Heroku cloud IP ranges",
+          "Can be bypassed per-domain via APP__PROXY__TRANSPORT_ROUTES (SOCKS/HTTP proxy)"
+        ]
+      }
+    };
+
+    function selectNode(id) {
+      const data = NODE_DATA[id];
+      if (!data) return;
+      document.querySelectorAll('.arch-node').forEach(el => {
+        el.classList.toggle('selected', el.dataset.node === id);
+      });
+      document.getElementById('insp-title').textContent = data.title;
+      document.getElementById('insp-badge').textContent = data.badge;
+      document.getElementById('insp-files').textContent = data.files;
+      document.getElementById('insp-desc').textContent = data.desc;
+      const ul = document.getElementById('insp-points');
+      ul.innerHTML = data.points.map(p =>
+        `<li class="flex items-start gap-2"><span class="mt-1 w-1.5 h-1.5 rounded-full bg-[var(--primary)] shrink-0"></span><span>${p}</span></li>`
+      ).join('');
+    }
+
+    document.querySelectorAll('.arch-node').forEach(el => {
+      el.addEventListener('click', () => selectNode(el.dataset.node));
+    });
+
+    // Tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => {
+          const active = b.dataset.tab === target;
+          b.classList.toggle('border-[var(--primary)]', active);
+          b.classList.toggle('text-[var(--foreground)]', active);
+          b.classList.toggle('bg-[var(--card)]', active);
+          b.classList.toggle('border-transparent', !active);
+          b.classList.toggle('text-[var(--muted-foreground)]', !active);
+        });
+        ['runtime', 'cicd', 'auth', 'features'].forEach(name => {
+          document.getElementById('tab-' + name).classList.toggle('hidden', name !== target);
+        });
+      });
+    });
+
+    // Initial selection
+    selectNode('middleware');
+  </script>
+</body>
+</html>
