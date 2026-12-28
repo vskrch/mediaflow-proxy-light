@@ -42,8 +42,10 @@ nav:
   - Configuration:
       - Environment variables: configuration/environment.md
       - TOML config file: configuration/toml.md
+      - Cloudflare WARP: configuration/warp.md
       - Docker: configuration/docker.md
       - Docker build optimization: DOCKER_OPTIMIZATION.md
+      - Oracle Cloud Free Tier: oracle-cloud.md
   - Usage:
       - Overview & endpoints: usage/overview.md
       - Forward proxy: usage/forward.md

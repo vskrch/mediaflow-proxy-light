@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 use crate::extractor::packed::{is_packed, unpack_packed_js};
 
@@ -17,7 +18,14 @@ pub struct StreamHGExtractor(pub BaseExtractor);
 
 impl StreamHGExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 
     fn find_hls2(html: &str) -> Option<String> {
@@ -41,10 +49,10 @@ impl Extractor for StreamHGExtractor {
     ) -> Result<ExtractorResult, ExtractorError> {
         let headers: HashMap<String, String> = HashMap::new();
 
-        let (html, _) = self.0.get_text(url, Some(headers)).await?;
+        let (html, final_url) = self.0.get_text(url, Some(headers)).await?;
 
         // Try direct match first; fall back to unpacking packed JS.
-        let final_url = if let Some(u) = Self::find_hls2(&html) {
+        let raw_url = if let Some(u) = Self::find_hls2(&html) {
             u
         } else if is_packed(&html) {
             let unpacked = unpack_packed_js(&html)
@@ -57,8 +65,8 @@ impl Extractor for StreamHGExtractor {
         };
 
         Ok(ExtractorResult {
-            destination_url: final_url,
-            request_headers: self.0.base_headers.clone(),
+            destination_url: resolve_against(&final_url, &raw_url),
+            request_headers: self.0.headers_with_defaults(&[]),
             mediaflow_endpoint: "hls_manifest_proxy",
         })
     }

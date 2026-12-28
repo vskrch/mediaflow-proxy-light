@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 
 fn atob_re() -> &'static Regex {
@@ -27,7 +28,14 @@ pub struct CityExtractor(pub BaseExtractor);
 
 impl CityExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 
     /// Decode a base64 string (mirrors JS `atob()`).
@@ -38,23 +46,45 @@ impl CityExtractor {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Find the first JSON array rooted at a `file:` or `sources:` key.
+    /// Find the first JSON array that is the direct value of a `file:` or
+    /// `sources:` key. A `[` belonging to a later unrelated key (e.g. a
+    /// `subtitle:` array) must not be picked up.
     fn extract_json_array(decoded: &str) -> Option<String> {
-        let start = decoded.find("file:").or_else(|| decoded.find("sources:"))?;
-        let bracket_start = decoded[start..].find('[').map(|i| start + i)?;
-
-        let mut depth: i32 = 0;
-        for (i, ch) in decoded[bracket_start..].char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(decoded[bracket_start..bracket_start + i + 1].to_string());
+        let mut search_from = 0usize;
+        while search_from < decoded.len() {
+            let rest = &decoded[search_from..];
+            let file_pos = rest.find("file:").map(|i| search_from + i);
+            let sources_pos = rest.find("sources:").map(|i| search_from + i);
+            let (key_pos, key_len) = match (file_pos, sources_pos) {
+                (Some(a), Some(b)) if a <= b => (a, "file:".len()),
+                (Some(_), Some(b)) => (b, "sources:".len()),
+                (Some(a), None) => (a, "file:".len()),
+                (None, Some(b)) => (b, "sources:".len()),
+                (None, None) => return None,
+            };
+            let after_key = &decoded[key_pos + key_len..];
+            let trimmed = after_key.trim_start();
+            if trimmed.starts_with('[') {
+                let whitespace = after_key.len() - trimmed.len();
+                let bracket_start = key_pos + key_len + whitespace;
+                let mut depth: i32 = 0;
+                for (i, ch) in decoded[bracket_start..].char_indices() {
+                    match ch {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(
+                                    decoded[bracket_start..bracket_start + i + 1].to_string(),
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                return None;
             }
+            search_from = key_pos + key_len;
         }
         None
     }
@@ -164,7 +194,7 @@ impl Extractor for CityExtractor {
         extra_headers.insert("referer".to_string(), clean_url.clone());
         extra_headers.insert("cookie".to_string(), cookie);
 
-        let (html, _) = self.0.get_text(&clean_url, Some(extra_headers)).await?;
+        let (html, final_url) = self.0.get_text(&clean_url, Some(extra_headers)).await?;
 
         let doc = Html::parse_document(&html);
         let sel = Selector::parse("script").unwrap();
@@ -210,25 +240,36 @@ impl Extractor for CityExtractor {
             ))
         })?;
 
-        let ua = self
+        let stream_url = resolve_against(&final_url, &stream_url);
+        let result_headers = self
             .0
-            .base_headers
-            .get("user-agent")
-            .cloned()
-            .unwrap_or_else(|| {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                    .to_string()
-            });
-
-        let mut result_headers = HashMap::new();
-        result_headers.insert("referer".to_string(), clean_url);
-        result_headers.insert("user-agent".to_string(), ua);
+            .headers_with_defaults(&[("referer", clean_url.as_str())]);
 
         Ok(ExtractorResult {
             destination_url: stream_url,
             request_headers: result_headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e9_city_json_array_requires_bracket_immediately_after_key() {
+        let with_subtitle = r#"{file:'x.m3u8', subtitle:[{"file":"en.vtt"}]}"#;
+        assert_eq!(CityExtractor::extract_json_array(with_subtitle), None);
+        let direct = r#"{sources:[{"file":"x.m3u8"},{"file":"y.m3u8"}]}"#;
+        assert_eq!(
+            CityExtractor::extract_json_array(direct).as_deref(),
+            Some(r#"[{"file":"x.m3u8"},{"file":"y.m3u8"}]"#)
+        );
+        let file_array = r#"file: [{"file":"x.m3u8"}]"#;
+        assert_eq!(
+            CityExtractor::extract_json_array(file_array).as_deref(),
+            Some(r#"[{"file":"x.m3u8"}]"#)
+        );
     }
 }

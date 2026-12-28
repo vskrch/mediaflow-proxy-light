@@ -180,6 +180,91 @@ fn valid_optional_port(port: &str) -> bool {
     !port.is_empty() && port.parse::<u16>().is_ok()
 }
 
+/// Redact credentials/tokens from a request path for access-log output.
+///
+/// Query strings are never part of the input. Encrypted `/_token_…` paths,
+/// Xtream credential segments and panel short-stream paths are reduced to a
+/// shape that still identifies the endpoint without leaking secrets.
+pub fn sanitize_access_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        // A destination written straight into the path: drop it and the rest.
+        if segment.eq_ignore_ascii_case("http:") || segment.eq_ignore_ascii_case("https:") {
+            segments.push("<redacted>");
+            break;
+        }
+        segments.push(if segment.starts_with("_token_") {
+            "_token_<redacted>"
+        } else if is_destination_segment(segment) {
+            "<redacted>"
+        } else {
+            segment
+        });
+    }
+
+    let mut out: Vec<&str> = Vec::new();
+    let mut rest = segments.as_slice();
+    if let Some((first, tail)) = rest.split_first() {
+        if *first == "_token_<redacted>" {
+            out.push(first);
+            rest = tail;
+        }
+    }
+
+    const INTERNAL_PREFIXES: &[&str] = &[
+        "proxy",
+        "extractor",
+        "playlist",
+        "speedtest",
+        "health",
+        "metrics",
+        "warp",
+        "base64",
+    ];
+
+    // How many leading segments are kept, and how many after them are secret.
+    let (keep, hide) = match rest.first().copied() {
+        Some("live" | "movie" | "series" | "timeshift") if rest.len() >= 3 => (1, 2),
+        // `/hls/{user}/{password}/{stream}` and `/hls/{user}/_panel/{path}`:
+        // only the file name is safe.
+        Some("hls") if rest.len() >= 4 => (1, rest.len() - 2),
+        Some("hls") if rest.len() >= 2 => (1, 1),
+        Some("hlsr") if rest.len() >= 4 => (1, 3),
+        Some(first) if rest.len() == 3 && !INTERNAL_PREFIXES.contains(&first) => (0, 2),
+        _ => (rest.len(), 0),
+    };
+    out.extend(rest.iter().take(keep));
+    out.extend(std::iter::repeat_n("<redacted>", hide));
+    out.extend(rest.iter().skip(keep + hide));
+    format!("/{}", out.join("/"))
+}
+
+/// Whether one path segment carries a destination URL (percent-encoded or
+/// base64, as `/proxy/stream/<base64>` does).
+fn is_destination_segment(segment: &str) -> bool {
+    let decoded = urlencoding::decode(segment).unwrap_or_else(|_| segment.into());
+    decoded.contains("://")
+        || crate::utils::base64_url::decode_base64_url(&decoded).is_some()
+        // `name.ext` after the payload, e.g. `<base64>.ts`.
+        || decoded
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| crate::utils::base64_url::decode_base64_url(stem).is_some())
+}
+
+/// Extract only the host (and optional port) from a URL for safe logging.
+pub fn url_host_only(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            },
+            None => "unknown host".to_string(),
+        },
+        Err(_) => "invalid url".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +392,91 @@ mod tests {
             public_proxy_base_url(&req, "/mediaflow"),
             "https://[::1]:8080/mediaflow"
         );
+    }
+    #[test]
+    fn test_sanitize_access_path_redacts_credentials() {
+        assert_eq!(sanitize_access_path("/"), "/");
+        assert_eq!(sanitize_access_path("/proxy/stream"), "/proxy/stream");
+        assert_eq!(
+            sanitize_access_path("/proxy/stream/cover.jpg"),
+            "/proxy/stream/cover.jpg"
+        );
+        assert_eq!(
+            sanitize_access_path("/_token_abcdef/proxy/stream"),
+            "/_token_<redacted>/proxy/stream"
+        );
+        assert_eq!(
+            sanitize_access_path("/_token_abcdef/live/user/pass/1.ts"),
+            "/_token_<redacted>/live/<redacted>/<redacted>/1.ts"
+        );
+        let packed =
+            crate::utils::base64_url::encode_url_to_base64("https://secret.example/v.ts?t=1");
+        for path in [
+            format!("/proxy/stream/{packed}"),
+            format!("/proxy/stream/{packed}.ts"),
+            "/proxy/stream/https%3A%2F%2Fsecret.example%2Fv.ts".to_string(),
+            "/proxy/stream/https://secret.example/v.ts".to_string(),
+        ] {
+            let safe = sanitize_access_path(&path);
+            assert!(safe.starts_with("/proxy/stream/<redacted>"), "{safe}");
+            assert!(!safe.contains("secret.example"), "{safe}");
+            assert!(!safe.contains(&packed), "{safe}");
+        }
+        assert_eq!(
+            sanitize_access_path("/live/dXNlcg/pass/1.ts"),
+            "/live/<redacted>/<redacted>/1.ts"
+        );
+        assert_eq!(
+            sanitize_access_path("/movie/dXNlcg/pass/1.mp4"),
+            "/movie/<redacted>/<redacted>/1.mp4"
+        );
+        assert_eq!(
+            sanitize_access_path("/series/dXNlcg/pass/1/2/3.mp4"),
+            "/series/<redacted>/<redacted>/1/2/3.mp4"
+        );
+        assert_eq!(
+            sanitize_access_path("/timeshift/dXNlcg/pass/60/2024-01-01/1.ts"),
+            "/timeshift/<redacted>/<redacted>/60/2024-01-01/1.ts"
+        );
+        assert_eq!(
+            sanitize_access_path("/hls/tokenvalue/1.m3u8"),
+            "/hls/<redacted>/1.m3u8"
+        );
+        assert_eq!(
+            sanitize_access_path("/dXNlcg/pass/1.ts"),
+            "/<redacted>/<redacted>/1.ts"
+        );
+        assert_eq!(
+            sanitize_access_path("/hlsr/tok/user/pass/5/start/end/index.m3u8"),
+            "/hlsr/<redacted>/<redacted>/<redacted>/5/start/end/index.m3u8"
+        );
+        assert_eq!(
+            sanitize_access_path("/streaming/timeshift.php"),
+            "/streaming/timeshift.php"
+        );
+        for path in [
+            "/live/user/password/1.ts",
+            "/dXNlcg/cGFzcw==/1",
+            "/hls/token/1.m3u8",
+            "/_token_secret/proxy/stream",
+            "/hls/dXNlcg/password/6.ts",
+            "/hls/dXNlcg/password/6",
+            "/hls/dXNlcg/_panel/password/7.ts",
+            "/hls/dXNlcg/_panel/hlsr/password/secret/7.ts",
+        ] {
+            let safe = sanitize_access_path(path);
+            assert!(!safe.contains("password"));
+            assert!(!safe.contains("secret"));
+            assert!(!safe.contains("token/"));
+        }
+    }
+
+    #[test]
+    fn test_url_host_only_drops_credentials_and_query() {
+        assert_eq!(
+            url_host_only("https://user:pass@example.com:8443/path?token=abc"),
+            "example.com:8443"
+        );
+        assert_eq!(url_host_only("not a url"), "invalid url");
     }
 }

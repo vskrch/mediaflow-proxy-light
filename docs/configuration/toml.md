@@ -36,7 +36,7 @@ path    = ""            # Public reverse-proxy path prefix, e.g. "/mediaflow/pre
 # Auth
 # ===========================================================================
 [auth]
-api_password = "changeme"   # Default — always replace with a strong secret before exposing the proxy
+api_password = "choose-a-long-secret"   # Set your own; placeholders are replaced by a random password
 
 # ===========================================================================
 # Proxy / upstream routing
@@ -45,7 +45,7 @@ api_password = "changeme"   # Default — always replace with a strong secret be
 connect_timeout  = 30       # TCP handshake timeout (seconds)
 follow_redirects = true
 buffer_size      = 262144   # Streaming buffer size in bytes (256 KB)
-proxy_url        = ""       # Global upstream proxy (http/https/socks4/socks5)
+proxy_url        = ""       # Upstream proxy (http/https/socks4/socks5); needs all_proxy or a route with proxy = true
 all_proxy        = false    # Route ALL upstream requests through proxy_url
 
 # ── Upstream tunables (all optional — defaults shown) ─────────────────────
@@ -62,8 +62,10 @@ max_concurrent_per_host = 10
 # Maximum concurrent in-flight upstream requests per origin host.
 # Matches aiohttp's `limit_per_host=10` and browsers' per-origin connection
 # cap.  Capping here forces HTTP/1.1 keep-alive reuse for bursty traffic —
-# later requests skip TCP+TLS setup and go significantly faster.  Excess
-# requests queue until a slot opens.  Set to 0 to disable (unlimited).
+# later requests skip TCP+TLS setup and go significantly faster.  Streaming
+# responses release their slot when the body ends/drops or 5 seconds after
+# response headers, whichever comes first.  Waiting for a slot times out after
+# connect_timeout × request_timeout_factor.  Set to 0 to disable.
 
 pool_idle_timeout       = 90
 # Seconds an idle upstream connection is kept in the pool before being
@@ -98,7 +100,7 @@ inactivity_timeout   = 60   # Seconds before an idle prefetcher is evicted
 [mpd]
 live_playlist_depth = 8     # Segments to include in live HLS media playlist
 live_init_cache_ttl = 60    # Seconds to cache MPD init segments
-remux_to_ts         = false # Remux DASH segments to MPEG-TS (default: fMP4)
+remux_to_ts         = false # Not supported: output stays fMP4, a warning is logged
 
 # ===========================================================================
 # DRM (ClearKey)
@@ -113,11 +115,11 @@ key_cache_ttl = 3600   # Seconds to cache ClearKey decryption keys
 cache_ttl = 3600  # Seconds to cache EPG/XMLTV data; 0 disables caching
 
 # ===========================================================================
-# Redis (optional — falls back to in-process moka cache)
+# Redis: not supported (these keys are read but unused)
 # ===========================================================================
 [redis]
-url             = ""   # e.g. "redis://localhost:6379"
-cache_namespace = ""   # Prefix for all Redis cache keys
+url             = ""
+cache_namespace = ""
 
 # ===========================================================================
 # Telegram MTProto
@@ -136,6 +138,21 @@ host         = "localhost"
 port         = 6878
 buffer_size  = 4194304   # MPEG-TS fan-out buffer in bytes (4 MB)
 # access_token = ""      # Static engine API token (some Android builds require this)
+
+# ===========================================================================
+# Cloudflare WARP (userspace usque tunnel; all outbound traffic goes through it)
+# ===========================================================================
+[warp]
+enabled        = false            # true also needs the usque binary
+binary         = "usque"          # path or name on PATH
+port           = 0                # loopback SOCKS port; 0 = pick a free port
+config         = ""               # pinned identity JSON or base64 (secret)
+team_token     = ""               # Zero Trust team JWT (secret)
+state_dir      = ""               # identity directory; empty = temp dir
+transport      = "auto"           # auto, quic or http2
+startup_wait   = 20               # seconds to wait for first connection
+probe_url      = "https://www.cloudflare.com/cdn-cgi/trace"
+probe_interval = 60               # seconds between health probes (min 1)
 
 # ===========================================================================
 # On-the-fly transcoding (requires ffmpeg in PATH)
@@ -181,12 +198,12 @@ Settings are resolved in this order (highest priority first):
 2. **TOML file** (`CONFIG_PATH`)
 3. **Built-in defaults**
 
-All fields except `[auth] api_password` have sensible defaults, so a minimal
-config only needs:
+Every field has a default, so a minimal
+config only needs your password. Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead.
 
 ```toml
 [auth]
-api_password = "your-secure-password"
+api_password = "choose-a-long-secret"
 ```
 
 ---

@@ -3,6 +3,9 @@
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Duration;
+
+use crate::proxy::stream::StreamManager;
 
 // ---------------------------------------------------------------------------
 // Common types
@@ -118,10 +121,47 @@ struct AllDebridServer {
     url: String,
 }
 
+const ALL_DEBRID_SPEEDTEST_URL: &str = "https://alldebrid.com/internalapi/v4/speedtest";
+
+/// Build a provider client without proxy routes (kept for direct/library use).
+/// The HTTP handler uses [`all_debrid_config_with_stream_manager`] so the call
+/// follows the configured transport routes and timeouts.
 pub async fn all_debrid_config(api_key: &str) -> Result<SpeedTestConfig, String> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("AllDebrid client error: {e}"))?;
+    all_debrid_config_with_client(
+        api_key,
+        &client,
+        ALL_DEBRID_SPEEDTEST_URL,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Provider call using the shared StreamManager client so proxy/route
+/// settings (proxy_url, transport_routes, verify_ssl, WARP egress) apply.
+pub async fn all_debrid_config_with_stream_manager(
+    api_key: &str,
+    stream_manager: &StreamManager,
+    timeout: Duration,
+) -> Result<SpeedTestConfig, String> {
+    let client = stream_manager
+        .client_for_url(ALL_DEBRID_SPEEDTEST_URL)
+        .map_err(|e| format!("AllDebrid client error: {e}"))?;
+    all_debrid_config_with_client(api_key, &client, ALL_DEBRID_SPEEDTEST_URL, timeout).await
+}
+
+async fn all_debrid_config_with_client(
+    api_key: &str,
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<SpeedTestConfig, String> {
     let resp = client
-        .get("https://alldebrid.com/internalapi/v4/speedtest")
+        .get(url)
+        .timeout(timeout)
         .header("user-agent", "MediaFlowProxy/1.0")
         .query(&[
             ("agent", "service"),
@@ -130,12 +170,12 @@ pub async fn all_debrid_config(api_key: &str) -> Result<SpeedTestConfig, String>
         ])
         .send()
         .await
-        .map_err(|e| format!("AllDebrid request failed: {e}"))?;
+        .map_err(|e| format!("AllDebrid request failed: {}", e.without_url()))?;
 
     let data: AllDebridResponse = resp
         .json()
         .await
-        .map_err(|e| format!("AllDebrid JSON parse error: {e}"))?;
+        .map_err(|e| format!("AllDebrid JSON parse error: {}", e.without_url()))?;
 
     if data.status != "success" {
         return Err("AllDebrid API returned non-success status".into());
@@ -164,4 +204,79 @@ pub async fn all_debrid_config(api_key: &str) -> Result<SpeedTestConfig, String>
         test_urls,
         user_info: Some(user_info),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn all_debrid_provider_call_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                // Never reply.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let client = reqwest::Client::builder().build().unwrap();
+        let started = std::time::Instant::now();
+        let result = all_debrid_config_with_client(
+            "test-key",
+            &client,
+            &format!("http://{addr}/speedtest"),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(result.is_err(), "stalled provider call must fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "provider call did not honour timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn all_debrid_provider_call_goes_through_the_configured_proxy() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let manager = StreamManager::new(crate::config::ProxyConfig {
+            connect_timeout: 5,
+            buffer_size: 8192,
+            follow_redirects: true,
+            proxy_url: Some(format!("http://{addr}")),
+            all_proxy: true,
+            transport_routes: HashMap::new(),
+            request_timeout_factor: 4,
+            max_concurrent_per_host: 10,
+            pool_idle_timeout: 5,
+            pool_max_idle_per_host: 1,
+            body_read_timeout: 5,
+        });
+        let result =
+            all_debrid_config_with_stream_manager("key", &manager, Duration::from_secs(3)).await;
+        assert!(result.is_err());
+        let head = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .expect("the proxy was not used")
+            .unwrap();
+        assert!(head.starts_with("CONNECT alldebrid.com:443"), "{head}");
+    }
 }

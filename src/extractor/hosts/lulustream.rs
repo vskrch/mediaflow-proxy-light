@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use regex::Regex;
-use rquest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    build_chrome_client, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    headers_to_rquest, resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError,
+    ExtractorResult, RouteResolver,
 };
 
 fn sources_re() -> &'static Regex {
@@ -15,15 +15,19 @@ fn sources_re() -> &'static Regex {
 
 pub struct LuluStreamExtractor {
     pub base: BaseExtractor,
-    chrome_client: rquest::Client,
 }
 
 impl LuluStreamExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        let chrome_client = build_chrome_client(proxy_url.as_deref());
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
         Self {
-            base: BaseExtractor::new(request_headers, proxy_url),
-            chrome_client,
+            base: BaseExtractor::with_resolver(request_headers, resolver),
         }
     }
 }
@@ -39,54 +43,45 @@ impl Extractor for LuluStreamExtractor {
         url: &str,
         _extra: &ExtraParams,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let ua = self
-            .base
-            .base_headers
-            .get("user-agent")
-            .cloned()
-            .unwrap_or_else(|| {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-                 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-                    .to_string()
-            });
-
-        let mut hm = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(&ua) {
-            hm.insert(HeaderName::from_static("user-agent"), v);
-        }
-
-        let resp = self
-            .chrome_client
+        let defaults = HashMap::from([(
+            "user-agent".to_string(),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+                .to_string(),
+        )]);
+        let hm = headers_to_rquest(&self.base.merged_headers(Some(&defaults)));
+        let client = self.base.chrome_client_for(url)?;
+        let resp = client
             .get(url)
             .headers(hm)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(ExtractorError::Http {
                 status,
-                message: format!("HTTP {status} from {url}"),
+                message: format!("HTTP {status}"),
             });
         }
 
+        let page_final_url = resp.url().to_string();
         let html = resp
             .text()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
-        let final_url = sources_re()
+        let found_url = sources_re()
             .captures(&html)
             .and_then(|c| c.name("url"))
             .map(|m| m.as_str().to_string())
             .ok_or_else(|| ExtractorError::extract("LuluStream: source URL not found"))?;
 
-        let mut headers = self.base.base_headers.clone();
-        headers.insert("referer".to_string(), url.to_string());
+        let headers = self.base.headers_with_defaults(&[("referer", url)]);
 
         Ok(ExtractorResult {
-            destination_url: final_url,
+            destination_url: resolve_against(&page_final_url, &found_url),
             request_headers: headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })

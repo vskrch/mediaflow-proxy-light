@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MediaFlow Proxy Light</title>
-    <link rel="icon" href="/logo.png" type="image/x-icon">
+    <link rel="icon" href="logo.png" type="image/x-icon">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
@@ -98,7 +98,7 @@
         <div class="hero-gradient rounded-3xl p-8 md:p-12 mb-10 animate-fade-in">
             <div class="flex flex-col md:flex-row items-center gap-8">
                 <div class="animate-float">
-                    <img src="/logo.png" alt="MediaFlow Proxy Light Logo" class="w-32 h-32 md:w-40 md:h-40 rounded-2xl shadow-2xl">
+                    <img src="logo.png" alt="MediaFlow Proxy Light Logo" class="w-32 h-32 md:w-40 md:h-40 rounded-2xl shadow-2xl">
                 </div>
                 <div class="text-center md:text-left">
                     <h1 class="text-4xl md:text-5xl font-bold gradient-text mb-4">
@@ -107,7 +107,7 @@
                     <p class="text-lg text-gray-600 dark:text-gray-300 max-w-xl">
                         A Rust port of
                         <a href="https://github.com/mhdzumair/mediaflow-proxy" class="font-semibold text-indigo-600 dark:text-indigo-400 underline decoration-dotted hover:decoration-solid" target="_blank" rel="noopener">mediaflow-proxy</a> &mdash;
-                        a high-performance, wire-compatible streaming proxy for HTTP(S), HLS, MPEG-DASH with real-time DRM decryption and on-the-fly transcoding. Runs as a single static binary (desktop / Docker) or bundled inside the Android / Android&nbsp;TV app.
+                        a high-performance, wire-compatible streaming proxy for HTTP(S), HLS, MPEG-DASH with real-time DRM decryption and optional transcoding. Runs as a single static binary (desktop / Docker) or bundled inside the Android / Android&nbsp;TV app.
                     </p>
                 </div>
             </div>
@@ -166,7 +166,7 @@
                             <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
                         </svg>
                     </span>
-                    <span class="text-gray-700 dark:text-gray-300 text-sm">HLS and DASH pre-buffering for improved streaming performance</span>
+                    <span class="text-gray-700 dark:text-gray-300 text-sm">HLS pre-buffering for smoother playback</span>
                 </div>
                 <div class="feature-item flex items-start gap-3 p-4 rounded-xl bg-gray-50 dark:bg-gray-700/50 border border-gray-100 dark:border-gray-700">
                     <span class="text-indigo-500 mt-0.5">
@@ -206,7 +206,7 @@
                             <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/>
                         </svg>
                     </span>
-                    <span class="text-gray-700 dark:text-gray-300 text-sm">On-the-fly transcoding to H.264 + AAC with GPU acceleration (NVIDIA, VideoToolbox, VAAPI)</span>
+                    <span class="text-gray-700 dark:text-gray-300 text-sm">Optional transcoding to H.264 + AAC (build with the transcode feature; NVIDIA, VideoToolbox, VAAPI)</span>
                 </div>
             </div>
         </div>
@@ -219,7 +219,7 @@
         
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-10 animate-slide-up" style="animation-delay: 0.3s;">
             <!-- Speed Test Card -->
-            <a href="/speedtest.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="speedtest.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-blue-500 to-cyan-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-blue-500 to-cyan-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -233,7 +233,7 @@
             </a>
 
             <!-- Playlist Builder Card -->
-            <a href="/playlist_builder.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="playlist_builder.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-emerald-500 to-green-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-emerald-500 to-green-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -247,7 +247,7 @@
             </a>
 
             <!-- URL Generator Card -->
-            <a href="/url_generator.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="url_generator.html" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-purple-500 to-pink-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -261,7 +261,7 @@
             </a>
 
             <!-- XC Proxy Card -->
-            <a href="/url_generator.html#xc" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="url_generator.html#xc" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-orange-500 to-red-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-orange-500 to-red-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -275,7 +275,7 @@
             </a>
 
             <!-- Acestream Proxy Card -->
-            <a href="/url_generator.html#acestream" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="url_generator.html#acestream" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-teal-500 to-cyan-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-teal-500 to-cyan-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -289,7 +289,7 @@
             </a>
 
             <!-- Telegram Proxy Card -->
-            <a href="/url_generator.html#telegram" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
+            <a href="url_generator.html#telegram" class="tool-card block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-200 dark:border-gray-700 hover:shadow-2xl">
                 <div class="h-2 bg-gradient-to-r from-sky-500 to-blue-500"></div>
                 <div class="p-6">
                     <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-sky-500 to-blue-500 flex items-center justify-center text-white text-2xl mb-4">
@@ -346,9 +346,9 @@
                     <h3 class="text-lg font-bold text-gray-800 dark:text-white">API Documentation</h3>
                 </div>
                 <p class="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                    Explore the Swagger UI for comprehensive details about the API endpoints.
+                    Read the documentation for the API endpoints and configuration.
                 </p>
-                <a href="/docs" class="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors">
+                <a href="https://mhdzumair.github.io/mediaflow-proxy-light/" target="_blank" rel="noopener" class="inline-flex items-center gap-2 text-sm font-semibold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors">
                     View API Docs
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>

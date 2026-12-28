@@ -33,7 +33,9 @@ docker buildx build \
 
 ## Dockerfile.local (dev workflow)
 
-Packages locally compiled binaries — no internet needed during the Docker build.
+Packages a locally compiled Linux binary. It must match the image's CPU and need glibc 2.36 or older (build on Debian 12 or an older distribution). BuildKit is required: `Dockerfile.local.dockerignore` limits the build context to the binary and the example config.
+
+Set `APP__AUTH__API_PASSWORD` when you run the image. The bundled config has a placeholder, so without it the server uses a random password printed in the log.
 
 ```bash
 # 1. Compile for both targets
@@ -72,25 +74,17 @@ The release workflow uses `Dockerfile.prebuilt`:
 
 ## Runtime image
 
-All Dockerfiles use `gcr.io/distroless/cc-debian12` as the runtime base — a minimal image (~12 MB) with no shell or package manager.
+`Dockerfile`, `Dockerfile.local` and `Dockerfile.prebuilt` run on `gcr.io/distroless/cc-debian12`, which has no shell or package manager. `Dockerfile.heroku` runs on `debian:bookworm-slim`.
 
-## Docker Compose with Redis
+## Docker Compose with Cloudflare WARP
 
-```yaml
-services:
-  proxy:
-    image: ghcr.io/mhdzumair/mediaflow-proxy-light:latest
-    ports:
-      - "8888:8888"
-    environment:
-      APP__AUTH__API_PASSWORD: "your-secure-password"
-      APP__REDIS__URL: "redis://redis:6379"
-    depends_on:
-      - redis
-    restart: unless-stopped
+`docker-compose.yml` in the repository root builds the proxy and the WARP client
+from source and keeps the WARP identity in a volume:
 
-  redis:
-    image: redis:7-alpine
-    command: redis-server --save "" --appendonly no
-    restart: unless-stopped
+```bash
+echo 'API_PASSWORD=choose-a-long-secret' > .env
+docker compose up -d --build
+curl "http://localhost:8888/warp/status?api_password=choose-a-long-secret"
 ```
+
+It works on amd64 and arm64. See [Cloudflare WARP](warp.md).

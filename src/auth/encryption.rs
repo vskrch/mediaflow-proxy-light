@@ -2,15 +2,22 @@ use aes::Aes256;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cbc::{Decryptor, Encryptor};
 use cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::AppError;
 
 type Aes256CbcEnc = Encryptor<Aes256>;
 type Aes256CbcDec = Decryptor<Aes256>;
+
+fn serialize_proxy_data(data: &ProxyData) -> Result<Vec<u8>, AppError> {
+    serde_json::to_vec(data)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize proxy data: {}", e)))
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ProxyData {
@@ -97,14 +104,34 @@ impl EncryptionHandler {
     }
 
     pub fn encrypt(&self, data: &ProxyData) -> Result<String, AppError> {
-        let json_data = serde_json::to_vec(data)
-            .map_err(|e| AppError::Internal(format!("Failed to serialize proxy data: {}", e)))?;
+        let json_data = serialize_proxy_data(data)?;
 
         let mut iv = [0u8; 16];
         rand::rng().fill_bytes(&mut iv);
 
+        self.encrypt_with_iv(&json_data, iv)
+    }
+
+    /// Like `encrypt`, but derives the IV deterministically from the plaintext
+    /// so identical input produces an identical token (required for stable
+    /// playlist segment/init URIs across reloads).
+    pub fn encrypt_deterministic(&self, data: &ProxyData) -> Result<String, AppError> {
+        let json_data = serialize_proxy_data(data)?;
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key)
+            .map_err(|e| AppError::Internal(format!("Failed to initialize HMAC: {}", e)))?;
+        mac.update(&json_data);
+        let digest = mac.finalize().into_bytes();
+
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&digest[..16]);
+
+        self.encrypt_with_iv(&json_data, iv)
+    }
+
+    fn encrypt_with_iv(&self, json_data: &[u8], iv: [u8; 16]) -> Result<String, AppError> {
         let enc = Aes256CbcEnc::new(&self.key.into(), &iv.into());
-        let ciphertext = enc.encrypt_padded_vec_mut::<Pkcs7>(&json_data);
+        let ciphertext = enc.encrypt_padded_vec_mut::<Pkcs7>(json_data);
 
         let mut final_data = Vec::with_capacity(16 + ciphertext.len());
         final_data.extend_from_slice(&iv);
@@ -229,6 +256,64 @@ mod tests {
         let token = handler.encrypt(&data).unwrap();
         let result = handler.decrypt(&token, Some("9.9.9.9"));
         assert!(matches!(result, Err(AppError::Auth(_))));
+    }
+
+    #[test]
+    fn test_encrypt_deterministic_same_input_same_token() {
+        let handler = EncryptionHandler::new(b"test_password").unwrap();
+        let data = ProxyData {
+            destination: "https://example.com/stream.m3u8".to_string(),
+            query_params: Some(serde_json::json!({"profile_id": "video_1080"})),
+            request_headers: Some(serde_json::json!({"Referer": "https://example.com/"})),
+            response_headers: None,
+            exp: Some(4_102_444_800),
+            ip: Some("1.2.3.4".to_string()),
+        };
+        assert_eq!(
+            handler.encrypt_deterministic(&data).unwrap(),
+            handler.encrypt_deterministic(&data).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_encrypt_deterministic_different_input_different_token() {
+        let handler = EncryptionHandler::new(b"test_password").unwrap();
+        let data = ProxyData {
+            destination: "https://example.com/stream.m3u8".to_string(),
+            query_params: None,
+            request_headers: None,
+            response_headers: None,
+            exp: None,
+            ip: None,
+        };
+        let other = ProxyData {
+            destination: "https://example.com/other.m3u8".to_string(),
+            ..data.clone()
+        };
+        assert_ne!(
+            handler.encrypt_deterministic(&data).unwrap(),
+            handler.encrypt_deterministic(&other).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_encrypt_deterministic_decrypt_roundtrip() {
+        let handler = EncryptionHandler::new(b"test_password").unwrap();
+        let data = ProxyData {
+            destination: "https://example.com/stream.m3u8".to_string(),
+            query_params: Some(serde_json::json!({"profile_id": "video_1080"})),
+            request_headers: Some(serde_json::json!({"Referer": "https://example.com/"})),
+            response_headers: None,
+            exp: Some(4_102_444_800),
+            ip: Some("1.2.3.4".to_string()),
+        };
+        let token = handler.encrypt_deterministic(&data).unwrap();
+        let decrypted = handler.decrypt(&token, Some("1.2.3.4")).unwrap();
+        assert_eq!(decrypted.destination, data.destination);
+        assert_eq!(decrypted.query_params, data.query_params);
+        assert_eq!(decrypted.request_headers, data.request_headers);
+        assert_eq!(decrypted.exp, data.exp);
+        assert_eq!(decrypted.ip, data.ip);
     }
 
     /// Verify token generated by Python equivalent:

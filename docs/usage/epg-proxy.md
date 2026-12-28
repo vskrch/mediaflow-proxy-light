@@ -57,7 +57,7 @@ GET /proxy/epg?d=http://provider.com/epg.xml&cache_ttl=0&api_password=secret
 - Subsequent requests within the TTL window are served from cache (`HIT`).
 - Set `APP__EPG__CACHE_TTL=0` to disable caching globally.
 - Per-request `cache_ttl=0` bypasses the cache for that request only.
-- When Redis is configured (`APP__REDIS__URL`), the EPG cache is stored in Redis and shared across all proxy instances.
+- The cache is per process. Redis is not supported.
 
 ## Channels DVR setup
 

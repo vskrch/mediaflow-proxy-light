@@ -50,7 +50,7 @@ pub async fn fetch_clearkey_keys(
         "type": "temporary"
     });
 
-    debug!("Requesting ClearKey license from {}", la_url);
+    debug!("Requesting ClearKey license");
 
     let response = client
         .post(la_url)

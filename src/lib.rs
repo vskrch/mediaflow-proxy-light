@@ -1,9 +1,13 @@
+mod app;
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod metrics;
 pub mod models;
 pub mod proxy;
+
+// Cloudflare WARP egress supervision
+pub mod warp;
 
 // Phase 1: HLS processing
 #[cfg(feature = "hls")]
@@ -32,6 +36,7 @@ pub mod xtream;
 pub mod extractor;
 
 // Phase 6: Playlist builder, speedtest, web UI
+pub mod epg;
 pub mod playlist_builder;
 pub mod speedtest;
 #[cfg(feature = "web-ui")]

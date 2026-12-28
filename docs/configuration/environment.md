@@ -15,7 +15,7 @@ All settings can be configured via environment variables using the `APP__<SECTIO
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP__AUTH__API_PASSWORD` | `changeme` | API password. All endpoints require `?api_password=<value>` (or an encrypted `?token=...`). Applies to `/proxy/*`, `/extractor/*`, `/metrics`, `/generate_url`, `/base64/*`, and the Xtream Codes endpoints. Only `/health` and the static web-UI pages are unauthenticated. **Always set a strong password in production.** |
+| `APP__AUTH__API_PASSWORD` | *(random per run)* | API password, sent as `?api_password=<value>` (or inside an encrypted token). Needed for `/proxy/*`, `/extractor/*`, `/playlist/*`, `/metrics`, `/base64/*` and the Xtream Codes endpoints. `/health`, `/generate_url`, `/generate_urls` and the web UI pages do not need it. Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead. An empty value turns authentication off. **Always set a strong password.** |
 
 ## Proxy / Routing
 
@@ -23,7 +23,7 @@ All settings can be configured via environment variables using the `APP__<SECTIO
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP__PROXY__PROXY_URL` | *(none)* | Global upstream proxy URL (`http://`, `https://`, `socks4://`, `socks5://`) |
+| `APP__PROXY__PROXY_URL` | *(none)* | Upstream proxy URL (`http://`, `https://`, `socks4://`, `socks5://`). Only used when `ALL_PROXY` is `true`, or by transport routes with `"proxy": true`. **Upgrading:** older releases used it for all traffic even without `ALL_PROXY`; set `ALL_PROXY=true` to keep that |
 | `APP__PROXY__ALL_PROXY` | `false` | If `true`, route all upstream requests through `PROXY_URL` |
 | `APP__PROXY__CONNECT_TIMEOUT` | `30` | TCP handshake timeout (seconds) |
 | `APP__PROXY__BUFFER_SIZE` | `262144` | Streaming buffer size in bytes (256 KB) |
@@ -40,7 +40,7 @@ for measured impact.
 | Variable | Default | Description |
 |---|---|---|
 | `APP__PROXY__REQUEST_TIMEOUT_FACTOR` | `8` | Multiplier on `CONNECT_TIMEOUT` for the full request timeout. Covers pool-wait + TCP + TLS + response-headers. Body streaming is NOT limited by this. |
-| `APP__PROXY__MAX_CONCURRENT_PER_HOST` | `10` | Max simultaneous upstream requests per origin host. Forces HTTP/1.1 keep-alive reuse for bursty traffic. Set to `0` to disable (unlimited parallelism). Matches aiohttp's `limit_per_host`. |
+| `APP__PROXY__MAX_CONCURRENT_PER_HOST` | `10` | Max simultaneous in-flight upstream requests per origin host. Forces HTTP/1.1 keep-alive reuse for bursty traffic. Streaming responses hold a slot only until the body ends/drops or 5 s after response headers, whichever comes first. Waiting for a slot times out after `CONNECT_TIMEOUT × REQUEST_TIMEOUT_FACTOR`. Set to `0` to disable (unlimited parallelism). |
 | `APP__PROXY__POOL_IDLE_TIMEOUT` | `90` | Seconds an idle upstream connection is kept before eviction. |
 | `APP__PROXY__POOL_MAX_IDLE_PER_HOST` | `100` | Maximum idle upstream connections retained per host per worker. |
 | `APP__PROXY__BODY_READ_TIMEOUT` | `60` | Timeout (seconds) for fully reading a small body via `fetch_bytes()` (manifests, playlists, EPG). Does not apply to streaming. |
@@ -76,7 +76,7 @@ Pattern format:
 |---|---|---|
 | `APP__MPD__LIVE_PLAYLIST_DEPTH` | `8` | Segments to include in a live HLS media playlist |
 | `APP__MPD__LIVE_INIT_CACHE_TTL` | `60` | Seconds to cache MPD init segments |
-| `APP__MPD__REMUX_TO_TS` | `false` | Remux DASH segments to MPEG-TS (default: fMP4) |
+| `APP__MPD__REMUX_TO_TS` | `false` | Not supported: output stays fMP4 and a warning is logged |
 
 ## DRM (ClearKey)
 
@@ -90,14 +90,9 @@ Pattern format:
 |---|---|---|
 | `APP__EPG__CACHE_TTL` | `3600` | Seconds to cache EPG/XMLTV data. `0` disables caching. |
 
-## Redis (optional)
+## Redis
 
-| Variable | Default | Description |
-|---|---|---|
-| `APP__REDIS__URL` | *(none)* | Redis connection URL, e.g. `redis://localhost:6379` |
-| `APP__REDIS__CACHE_NAMESPACE` | *(none)* | Prefix added to all Redis cache keys |
-
-When `APP__REDIS__URL` is empty the proxy falls back to the in-process `moka` cache.
+Not supported. `APP__REDIS__URL` and `APP__REDIS__CACHE_NAMESPACE` are read but nothing uses them; all caches are in process memory.
 
 ## Telegram
 
@@ -126,11 +121,29 @@ When `APP__REDIS__URL` is empty the proxy falls back to the in-process `moka` ca
 | `APP__TRANSCODE__VIDEO_BITRATE` | `4M` | Target video bitrate passed to FFmpeg |
 | `APP__TRANSCODE__AUDIO_BITRATE` | `192000` | Target audio bitrate in bits per second |
 
+## Cloudflare WARP
+
+When enabled, all outbound traffic goes through a supervised `usque` WARP
+tunnel and fails closed if it is down. See [Cloudflare WARP](warp.md).
+
+| Variable | Default | Description |
+|---|---|---|
+| `APP__WARP__ENABLED` | `false` | Enable the WARP supervisor and force all egress through it |
+| `APP__WARP__BINARY` | `usque` | Path or name on PATH of the usque binary |
+| `APP__WARP__PORT` | `0` | Loopback SOCKS port; `0` picks a free port once at startup |
+| `APP__WARP__CONFIG` | *(none)* | Pinned usque identity JSON or base64 of it (secret) |
+| `APP__WARP__TEAM_TOKEN` | *(none)* | Zero Trust team JWT for `register --jwt` (secret) |
+| `APP__WARP__STATE_DIR` | *(temp dir)* | Directory for the auto-registered identity |
+| `APP__WARP__TRANSPORT` | `auto` | `auto`, `quic` or `http2` |
+| `APP__WARP__STARTUP_WAIT` | `20` | Seconds to wait for the first connection before listening |
+| `APP__WARP__PROBE_URL` | `https://www.cloudflare.com/cdn-cgi/trace` | Health/exit probe URL |
+| `APP__WARP__PROBE_INTERVAL` | `60` | Seconds between health probes (min 1) |
+
 ## Logging
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP__LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
+| `APP__LOG_LEVEL` | `info,actix_http::h1=off` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
 
 ## Config file path
 

@@ -8,23 +8,30 @@ use aes_gcm::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 
 pub struct FileMoonExtractor(pub BaseExtractor);
 
 impl FileMoonExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
 /// Decode a base64url-encoded string (with or without padding) into bytes.
 fn base64url_decode(input: &str) -> Result<Vec<u8>, ExtractorError> {
-    // Normalize: replace URL-safe chars with standard base64 chars, strip padding.
-    let normalized = input.replace('-', "+").replace('_', "/");
-    // Strip any existing padding then re-decode without pad (engine handles it).
-    let stripped = normalized.trim_end_matches('=');
+    // URL_SAFE_NO_PAD accepts the URL-safe alphabet (`-` and `_`); only
+    // padding must be stripped because the no-pad engine rejects `=`.
+    let stripped = input.trim().trim_end_matches('=');
     URL_SAFE_NO_PAD
         .decode(stripped)
         .map_err(|e| ExtractorError::extract(format!("base64url decode failed: {e}")))
@@ -121,16 +128,19 @@ impl Extractor for FileMoonExtractor {
         // ----------------------------------------------------------------
         // 2. Call the API endpoint.
         // ----------------------------------------------------------------
-        let scheme = parsed.scheme();
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| ExtractorError::extract("URL has no host"))?;
-        let api_url = format!("{scheme}://{host}/api/videos/{code}");
+        if parsed.host_str().is_none() {
+            return Err(ExtractorError::extract("URL has no host"));
+        }
+        let mut api_parsed = parsed.clone();
+        api_parsed.set_path(&format!("/api/videos/{code}"));
+        api_parsed.set_query(None);
+        api_parsed.set_fragment(None);
+        let api_url = api_parsed.to_string();
 
         let mut req_headers = HashMap::new();
         req_headers.insert("referer".to_string(), url.to_string());
 
-        let (text, _final_url) = self.0.get_text(&api_url, Some(req_headers)).await?;
+        let (text, final_url) = self.0.get_text(&api_url, Some(req_headers)).await?;
 
         // ----------------------------------------------------------------
         // 3. Parse the JSON response.
@@ -173,21 +183,65 @@ impl Extractor for FileMoonExtractor {
                 ExtractorError::extract("FileMoon: no HLS source found in decrypted playback")
             })?;
 
-        let destination_url = hls_source["url"]
+        let raw_destination = hls_source["url"]
             .as_str()
-            .ok_or_else(|| ExtractorError::extract("FileMoon: HLS source has no url field"))?
-            .to_string();
+            .ok_or_else(|| ExtractorError::extract("FileMoon: HLS source has no url field"))?;
+        let destination_url = resolve_against(&final_url, raw_destination);
 
         // ----------------------------------------------------------------
         // 6. Build result headers and return.
         // ----------------------------------------------------------------
-        let mut result_headers = self.0.base_headers.clone();
-        result_headers.insert("referer".to_string(), url.to_string());
+        let result_headers = self.0.headers_with_defaults(&[("referer", url)]);
 
         Ok(ExtractorResult {
             destination_url,
             request_headers: result_headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2_base64url_decodes_dash_and_underscore() {
+        let raw: Vec<u8> = vec![0xfb, 0xff, 0xbf, 0x00, 0xff, 0xee, 0x91, 0x23, 0x45, 0x67];
+        let enc = URL_SAFE_NO_PAD.encode(&raw);
+        assert!(enc.contains('-') || enc.contains('_'), "fixture: {enc}");
+        assert_eq!(base64url_decode(&enc).unwrap(), raw);
+        assert_eq!(base64url_decode(&format!("{enc}==")).unwrap(), raw);
+        // Explicit strings exercising both '-' and '_'.
+        assert_eq!(base64url_decode("-_8").unwrap(), vec![0xfb, 0xff]);
+    }
+
+    #[test]
+    fn e2_filemoon_decrypts_key_and_iv_with_urlsafe_chars() {
+        use aes_gcm::aead::Aead;
+        let key: Vec<u8> = [0xfb, 0xff].repeat(16);
+        let iv = [
+            0xfb, 0xff, 0xfb, 0xff, 0xfb, 0xff, 0xfb, 0xff, 0xfb, 0xff, 0xfb, 0xff,
+        ];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let plaintext = br#"{"sources":[{"mime_type":"application/vnd.apple.mpegurl","url":"https://cdn.example/x.m3u8"}]}"#;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&iv), plaintext.as_slice())
+            .unwrap();
+        let enc_key = URL_SAFE_NO_PAD.encode(&key);
+        let enc_iv = URL_SAFE_NO_PAD.encode(iv);
+        let enc_payload = URL_SAFE_NO_PAD.encode(&ct);
+        assert!(enc_key.contains('-') && enc_key.contains('_'));
+        assert!(enc_iv.contains('-') && enc_iv.contains('_'));
+        let playback = serde_json::json!({
+            "key_parts": [enc_key],
+            "iv": enc_iv,
+            "payload": enc_payload,
+        });
+        let decrypted = decrypt_playback(&playback).unwrap();
+        assert_eq!(
+            decrypted["sources"][0]["url"].as_str(),
+            Some("https://cdn.example/x.m3u8")
+        );
     }
 }

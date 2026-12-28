@@ -37,6 +37,8 @@ Uses locally compiled binaries.
 
 **Cons:**
 - Requires local cross-compilation setup
+- The binary must need glibc 2.36 or older
+- Needs BuildKit (`Dockerfile.local.dockerignore` sets the build context)
 - Must build binaries before Docker build
 
 ### 3. `Dockerfile` (Original)
@@ -130,7 +132,7 @@ Key changes:
 - **Local method**: Uses your own compiled binaries (maximum security)
 - **Source method**: Compiles from source (traditional approach)
 
-All methods use the same minimal `distroless/cc-debian11` base image for the runtime stage.
+All three use the `distroless/cc-debian12` base image for the runtime stage.
 
 ## Troubleshooting
 

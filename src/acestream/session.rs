@@ -10,11 +10,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::Stream;
-
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use futures::Stream;
 use serde::Deserialize;
+use tokio::sync::watch;
 use uuid::Uuid;
+
+const DEFAULT_GRACE: Duration = Duration::from_secs(30);
+const SESSION_STALE_TTL: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------------------
 // Engine JSON response
@@ -68,49 +72,134 @@ impl AcestreamSession {
     pub fn is_stale(&self, ttl: Duration) -> bool {
         self.last_access.elapsed() > ttl
     }
+
+    fn has_viewers(&self) -> bool {
+        self.client_count.load(Ordering::SeqCst) > 0
+    }
+}
+
+enum InitError {
+    /// The engine's own `error` field.
+    Engine(String),
+    Transport(String),
+}
+
+/// Releases the creation slot even if the creating request is dropped.
+struct CreationSlot {
+    inner: Arc<Inner>,
+    key: String,
+    _done: watch::Sender<()>,
+}
+
+impl Drop for CreationSlot {
+    fn drop(&mut self) {
+        self.inner.creating.remove(&self.key);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-pub struct AcestreamSessionManager {
-    sessions: Arc<DashMap<String, AcestreamSession>>,
+struct Inner {
+    sessions: DashMap<String, AcestreamSession>,
+    /// One in-flight creation per infohash. Waiters hold the receiver; it
+    /// closes when the creator finishes or is cancelled.
+    creating: DashMap<String, watch::Receiver<()>>,
     /// Short-lived HTTP client for engine control calls (stat, stop, session init).
     client: reqwest::Client,
     /// Streaming HTTP client for /ace/getstream — NO overall timeout so a live
     /// MPEG-TS connection is never killed by the request_timeout_factor limit.
-    /// Only the connect timeout is set (guards against engine startup delays).
     stream_client: reqwest::Client,
+    grace: Duration,
+    stale_ttl: Duration,
+}
+
+#[derive(Clone)]
+pub struct AcestreamSessionManager {
+    inner: Arc<Inner>,
 }
 
 impl Default for AcestreamSessionManager {
     fn default() -> Self {
-        Self {
-            sessions: Arc::new(DashMap::new()),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
-            stream_client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                // Deliberately no .timeout() — live MPEG-TS streams run indefinitely.
-                .no_gzip()
-                .no_deflate()
-                .no_brotli()
-                .build()
-                .unwrap_or_default(),
-        }
+        Self::new()
     }
 }
 
 impl AcestreamSessionManager {
     pub fn new() -> Self {
-        Self::default()
+        let manager = Self::with_limits(DEFAULT_GRACE, SESSION_STALE_TTL);
+        manager.spawn_reaper();
+        manager
+    }
+
+    pub(crate) fn with_limits(grace: Duration, stale_ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                sessions: DashMap::new(),
+                creating: DashMap::new(),
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_default(),
+                stream_client: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(30))
+                    // Deliberately no .timeout() — live MPEG-TS streams run indefinitely.
+                    .no_gzip()
+                    .no_deflate()
+                    .no_brotli()
+                    .build()
+                    .unwrap_or_default(),
+                grace,
+                stale_ttl,
+            }),
+        }
+    }
+
+    pub(crate) fn spawn_reaper(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let manager = self.clone();
+        let grace = self.inner.grace;
+        let interval = (grace / 4).clamp(Duration::from_millis(25), Duration::from_secs(5));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate first tick.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                manager.reap_idle_once().await;
+            }
+        });
+    }
+
+    fn lookup_valid(&self, infohash: &str) -> Option<AcestreamSession> {
+        let mut entry = self.inner.sessions.get_mut(infohash)?;
+        let has_viewers = entry.has_viewers();
+        if has_viewers || !entry.is_stale(self.inner.stale_ttl) {
+            entry.touch();
+            return Some(entry.clone());
+        }
+        None
+    }
+
+    fn take_stale_idle(&self, infohash: &str) -> Option<AcestreamSession> {
+        match self.inner.sessions.entry(infohash.to_string()) {
+            Entry::Occupied(entry)
+                if !entry.get().has_viewers() && entry.get().is_stale(self.inner.stale_ttl) =>
+            {
+                Some(entry.remove())
+            }
+            _ => None,
+        }
     }
 
     /// Get an existing live session or start a new one with the engine.
+    ///
+    /// Concurrent first requests for the same id are coalesced so only one
+    /// engine session is created.
     pub async fn get_or_create(
         &self,
         engine_host: &str,
@@ -119,24 +208,64 @@ impl AcestreamSessionManager {
         content_id: Option<&str>,
         access_token: Option<&str>,
     ) -> Result<AcestreamSession, String> {
-        // Return cached session if still live
-        if let Some(mut entry) = self.sessions.get_mut(infohash) {
-            if !entry.is_stale(Duration::from_secs(300)) {
-                entry.touch();
-                return Ok(entry.clone());
+        loop {
+            if let Some(session) = self.lookup_valid(infohash) {
+                return Ok(session);
             }
-        }
 
-        // Start a fresh session with the engine.
-        // Try the JSON API first (returns access_token for premium / unrestricted engines).
-        // If the engine requires premium for the JSON API, fall back to direct HLS mode
-        // which works on free Android builds (stream plays with engine-injected ads).
+            let slot = match self.inner.creating.entry(infohash.to_string()) {
+                Entry::Vacant(vacant) => {
+                    let (tx, rx) = watch::channel(());
+                    vacant.insert(rx);
+                    Ok(CreationSlot {
+                        inner: Arc::clone(&self.inner),
+                        key: infohash.to_string(),
+                        _done: tx,
+                    })
+                }
+                Entry::Occupied(occupied) => Err(occupied.get().clone()),
+            };
+
+            let _slot = match slot {
+                Ok(slot) => slot,
+                Err(mut rx) => {
+                    // Errors once the creator drops its slot.
+                    let _ = rx.changed().await;
+                    continue;
+                }
+            };
+
+            // Re-check after claiming in case a creator just finished.
+            if let Some(session) = self.lookup_valid(infohash) {
+                return Ok(session);
+            }
+            if let Some(old) = self.take_stale_idle(infohash) {
+                self.spawn_stop_task(old.command_url, old.infohash);
+            }
+            let session = self
+                .create_session(engine_host, engine_port, infohash, content_id, access_token)
+                .await?;
+            self.inner
+                .sessions
+                .insert(infohash.to_string(), session.clone());
+            return Ok(session);
+        }
+    }
+
+    async fn create_session(
+        &self,
+        engine_host: &str,
+        engine_port: u16,
+        infohash: &str,
+        content_id: Option<&str>,
+        access_token: Option<&str>,
+    ) -> Result<AcestreamSession, String> {
         let pid = Uuid::new_v4().to_string();
 
         // Append static access_token if configured (required on some Android engine builds)
         let token_suffix = access_token
             .filter(|t| !t.is_empty())
-            .map(|t| format!("&token={t}"))
+            .map(|t| format!("&token={}", urlencoding::encode(t)))
             .unwrap_or_default();
 
         // Mirror Python's parameter name choice:
@@ -146,31 +275,31 @@ impl AcestreamSessionManager {
             Some(cid) => ("id", cid),
             None => ("infohash", infohash),
         };
+        let id_param = urlencoding::encode(id_param);
 
         let json_url = format!(
             "http://{engine_host}:{engine_port}/ace/manifest.m3u8\
              ?format=json&pid={pid}&{id_key}={id_param}{token_suffix}"
         );
 
-        tracing::debug!("Acestream JSON init: {json_url}");
+        tracing::debug!("Acestream JSON init for {}:{engine_port}", engine_host);
 
         let (playback_url, command_url, stat_url, is_free_mode) = match self
             .try_json_session(&json_url, engine_host, engine_port)
             .await
         {
             Ok((url, cmd, stat)) => (url, cmd, stat, false),
-            Err(e) => {
+            Err(InitError::Transport(e)) => return Err(e),
+            Err(InitError::Engine(e)) => {
                 tracing::warn!("Acestream JSON init error: {e}");
                 if is_premium_error(&e) {
                     tracing::info!(
                         "Acestream engine requires premium for JSON API — \
-                             falling back to direct HLS mode (free tier)"
+                         falling back to direct HLS mode (free tier)"
                     );
-                    // Free mode: only manifest.m3u8 works; getstream returns 500.
                     let url = format!(
-                            "http://{engine_host}:{engine_port}/ace/manifest.m3u8?{id_key}={id_param}{token_suffix}"
-                        );
-                    // Synthetic command URL for free mode
+                        "http://{engine_host}:{engine_port}/ace/manifest.m3u8?{id_key}={id_param}{token_suffix}"
+                    );
                     let cmd = Some(format!(
                         "http://{engine_host}:{engine_port}/ace/cmd?pid={pid}"
                     ));
@@ -182,7 +311,7 @@ impl AcestreamSessionManager {
             }
         };
 
-        let session = AcestreamSession {
+        Ok(AcestreamSession {
             infohash: infohash.to_string(),
             pid,
             playback_url,
@@ -194,10 +323,7 @@ impl AcestreamSessionManager {
             created_at: Instant::now(),
             last_access: Instant::now(),
             client_count: Arc::new(AtomicUsize::new(0)),
-        };
-
-        self.sessions.insert(infohash.to_string(), session.clone());
-        Ok(session)
+        })
     }
 
     /// Try the JSON session init endpoint, returning (playback_url, command_url, stat_url).
@@ -206,40 +332,36 @@ impl AcestreamSessionManager {
         url: &str,
         engine_host: &str,
         engine_port: u16,
-    ) -> Result<(String, Option<String>, Option<String>), String> {
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Engine request failed: {e}"))?;
+    ) -> Result<(String, Option<String>, Option<String>), InitError> {
+        let resp = self.inner.client.get(url).send().await.map_err(|e| {
+            InitError::Transport(format!("Engine request failed: {}", e.without_url()))
+        })?;
 
         if !resp.status().is_success() {
-            return Err(format!("Engine returned HTTP {}", resp.status()));
+            return Err(InitError::Transport(format!(
+                "Engine returned HTTP {}",
+                resp.status()
+            )));
         }
 
-        let body: EngineJsonResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("Engine JSON parse error: {e}"))?;
+        let body: EngineJsonResponse = resp.json().await.map_err(|e| {
+            InitError::Transport(format!("Engine JSON parse error: {}", e.without_url()))
+        })?;
 
         if let Some(err) = body.error {
-            return Err(format!("premium:{err}"));
+            // Keep the engine's own error text; only is_premium_error() decides
+            // whether this is a premium restriction.
+            return Err(InitError::Engine(err));
         }
 
-        let engine = body
-            .response
-            .ok_or_else(|| "Engine response missing 'response' field".to_string())?;
+        let engine = body.response.ok_or_else(|| {
+            InitError::Transport("Engine response missing 'response' field".to_string())
+        })?;
 
-        let playback_url = engine
-            .playback_url
-            .ok_or_else(|| "Engine response missing playback_url".to_string())?;
+        let playback_url = engine.playback_url.ok_or_else(|| {
+            InitError::Transport("Engine response missing playback_url".to_string())
+        })?;
 
-        // The acestream engine always embeds its own hostname in the returned URLs
-        // (e.g. "http://localhost:6878/ace/m/...").  When the engine is running on
-        // a remote host we must rewrite those references so that subsequent fetches
-        // (manifest, stat, command) go to the right machine instead of the
-        // proxy's own localhost.
         Ok((
             rewrite_engine_host(playback_url, engine_host, engine_port),
             engine
@@ -252,20 +374,17 @@ impl AcestreamSessionManager {
     }
 
     /// Open a raw MPEG-TS stream from the Acestream engine's getstream endpoint.
-    ///
-    /// Uses the no-timeout `stream_client` so the connection is not killed by
-    /// the proxy's `request_timeout_factor` limit (which only guards short-lived
-    /// manifest/segment fetches, not indefinite live streams).
     pub async fn open_ts_stream(
         &self,
         ts_url: &str,
     ) -> Result<impl Stream<Item = Result<Bytes, String>>, String> {
         let response = self
+            .inner
             .stream_client
             .get(ts_url)
             .send()
             .await
-            .map_err(|e| format!("Acestream getstream connect failed: {e}"))?;
+            .map_err(|e| format!("Acestream getstream connect failed: {}", e.without_url()))?;
 
         if !response.status().is_success() {
             return Err(format!(
@@ -277,88 +396,61 @@ impl AcestreamSessionManager {
         use futures::StreamExt;
         Ok(response
             .bytes_stream()
-            .map(|r| r.map_err(|e| format!("Acestream stream read error: {e}"))))
+            .map(|r| r.map_err(|e| format!("Acestream stream read error: {}", e.without_url()))))
     }
 
-    /// Increment the client count for a session (call once per active stream consumer).
-    pub fn increment_client(&self, infohash: &str) {
-        if let Some(s) = self.sessions.get(infohash) {
-            s.client_count.fetch_add(1, Ordering::Relaxed);
-        }
+    /// Increment the client count for a specific session instance.
+    pub fn increment_client(&self, session: &AcestreamSession) {
+        session.client_count.fetch_add(1, Ordering::SeqCst);
+        self.touch_session(&session.infohash);
     }
 
-    /// Decrement the client count; stop the engine session only when the last client leaves.
-    ///
-    /// The session is removed from the map **immediately** when the last client disconnects
-    /// so that any reconnecting client gets a fresh session with a new `pid`.  Reusing an
-    /// old `pid` after the engine closes its getstream connection causes the engine to serve
-    /// only the remaining buffer (a few seconds) instead of starting a fresh live stream.
-    ///
-    /// The engine stop command itself is delayed by 30 seconds: if the reconnect creates a
-    /// new session before the timer fires, the stop is skipped (the new session owns the
-    /// engine lifecycle).  This keeps the engine warm during quick probe → real-connect
-    /// sequences without locking the new client into a stale getstream `pid`.
-    pub async fn release_client(&self, infohash: &str) {
-        let prev_count = match self.sessions.get(infohash) {
-            Some(s) => s.client_count.fetch_sub(1, Ordering::Relaxed),
-            None => return,
+    /// Decrement the viewer count. An idle session stays registered so that a
+    /// reconnect reuses it; the reaper stops it after the grace time. A session
+    /// that was already replaced is stopped when its last viewer leaves.
+    pub fn release_client(&self, session: &AcestreamSession) {
+        let Ok(prev) = session
+            .client_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        else {
+            return;
         };
-        // DashMap read-lock released here (guard dropped at end of `match`)
-
-        if prev_count == 0 {
-            // Underflow guard — shouldn't happen but AtomicUsize wraps on subtract.
+        if prev != 1 {
             return;
         }
+        match self.inner.sessions.get_mut(&session.infohash) {
+            Some(mut entry) if entry.pid == session.pid => entry.touch(),
+            _ => self.spawn_stop_task(session.command_url.clone(), session.infohash.clone()),
+        }
+    }
 
-        if prev_count > 1 {
-            tracing::debug!(
-                "Acestream client released ({} remaining) for {infohash:.16}",
-                prev_count - 1
-            );
+    fn spawn_stop_task(&self, command_url: Option<String>, infohash: String) {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-
-        // Last client disconnected — remove the session from the map NOW so that
-        // reconnecting clients always get a fresh session (new pid).
-        let command_url = self
-            .sessions
-            .get(infohash)
-            .and_then(|s| s.command_url.clone());
-        self.sessions.remove(infohash);
-
-        tracing::debug!(
-            "Acestream last client released for {infohash:.16} — session removed, engine stops in 30 s"
-        );
-
         let manager = self.clone();
-        let infohash_owned = infohash.to_string();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if manager.sessions.contains_key(&infohash_owned) {
-                // A new session was created during the grace period — it owns the engine now.
-                tracing::debug!(
-                    "Acestream grace period: new session active for {infohash_owned:.16}, skipping engine stop"
-                );
-            } else {
-                tracing::info!(
-                    "Acestream stopping idle engine for {infohash_owned:.16} after grace period"
-                );
-                manager
-                    .send_stop_command(&infohash_owned, command_url)
-                    .await;
-            }
+            manager.send_stop_command(&infohash, command_url).await;
         });
     }
 
-    /// Send a stop command to the engine for a session (forced, e.g. admin/invalidation).
-    pub async fn stop_session(&self, infohash: &str) {
-        let command_url = self
-            .sessions
-            .get(infohash)
-            .and_then(|s| s.command_url.clone());
+    /// Update last-access for an existing session (e.g. manifest segment fetch).
+    pub fn touch_session(&self, infohash: &str) {
+        if let Some(mut entry) = self.inner.sessions.get_mut(infohash) {
+            entry.touch();
+        }
+    }
 
-        self.sessions.remove(infohash);
-        self.send_stop_command(infohash, command_url).await;
+    /// Remove this exact session instance from the registry, stopping it at
+    /// the engine if nobody is watching it.
+    pub fn invalidate_session(&self, session: &AcestreamSession) {
+        let removed = match self.inner.sessions.entry(session.infohash.clone()) {
+            Entry::Occupied(entry) if entry.get().pid == session.pid => Some(entry.remove()),
+            _ => None,
+        };
+        if let Some(old) = removed.filter(|s| !s.has_viewers()) {
+            self.spawn_stop_task(old.command_url, old.infohash);
+        }
     }
 
     async fn send_stop_command(&self, infohash: &str, command_url: Option<String>) {
@@ -368,8 +460,9 @@ impl AcestreamSessionManager {
             } else {
                 format!("{url}?method=stop")
             };
-            tracing::info!("Acestream: stopping session {infohash:.16} via {stop_url}");
+            tracing::info!("Acestream: stopping session {infohash:.16}");
             let _ = self
+                .inner
                 .client
                 .get(&stop_url)
                 .timeout(Duration::from_secs(5))
@@ -378,44 +471,365 @@ impl AcestreamSessionManager {
         }
     }
 
-    /// Invalidate a session without sending a stop command (e.g. after 403 from engine).
-    pub fn invalidate(&self, infohash: &str) {
-        self.sessions.remove(infohash);
+    /// Stop and remove idle sessions (no viewers, no access for the grace period).
+    pub async fn reap_idle_once(&self) {
+        let now = Instant::now();
+        let mut idle: Vec<(String, String)> = Vec::new();
+        {
+            for entry in self.inner.sessions.iter() {
+                if !entry.has_viewers()
+                    && now.saturating_duration_since(entry.last_access) >= self.inner.grace
+                {
+                    idle.push((entry.infohash.clone(), entry.pid.clone()));
+                }
+            }
+        }
+        for (infohash, pid) in idle {
+            let removed = match self.inner.sessions.entry(infohash.clone()) {
+                Entry::Occupied(entry)
+                    if entry.get().pid == pid
+                        && !entry.get().has_viewers()
+                        && entry.get().last_access.elapsed() >= self.inner.grace =>
+                {
+                    Some(entry.remove())
+                }
+                _ => None,
+            };
+            if let Some(session) = removed {
+                tracing::info!("Acestream reaping idle session {:.16}", session.infohash);
+                self.send_stop_command(&session.infohash, session.command_url)
+                    .await;
+            }
+        }
+    }
+
+    /// Status snapshot for `/proxy/acestream/status`.
+    pub fn list_sessions(&self) -> Vec<serde_json::Value> {
+        let mut out: Vec<serde_json::Value> = self
+            .inner
+            .sessions
+            .iter()
+            .map(|entry| {
+                let count = entry.client_count.load(Ordering::SeqCst);
+                serde_json::json!({
+                    "infohash": entry.infohash,
+                    "pid": entry.pid,
+                    "client_count": count,
+                    "age_seconds": entry.created_at.elapsed().as_secs(),
+                    "is_live": entry.is_live,
+                    "is_free_mode": entry.is_free_mode,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.get("infohash")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("infohash").and_then(|v| v.as_str()))
+        });
+        out
     }
 }
 
-/// Returns true if the error string indicates the engine requires premium.
-fn is_premium_error(e: &str) -> bool {
-    let lower = e.to_lowercase();
-    lower.contains("premium") || lower.contains("activate") || lower.contains("subscription")
-}
-
-/// Returns true if `s` looks like a 40-character lowercase hex infohash.
-fn is_infohash(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+/// Returns true only when the engine's own error text indicates premium.
+pub(crate) fn is_premium_error(e: &str) -> bool {
+    e.to_lowercase().contains("premium")
 }
 
 /// Rewrite the host:port in a URL returned by the acestream engine.
-///
-/// The engine always embeds its own view of its address (typically
-/// `localhost:6878`) in `playback_url`, `stat_url` and `command_url`.
-/// When the proxy is running on a different machine than the engine we must
-/// replace those self-references with the configured `engine_host:engine_port`
-/// so that subsequent HTTP calls actually reach the engine.
-///
-/// We replace any of the common self-referencing forms:
-///   `localhost`, `127.0.0.1`, `::1`
 fn rewrite_engine_host(url: String, engine_host: &str, engine_port: u16) -> String {
-    // If the engine host is already localhost/loopback, nothing to rewrite.
     let host_is_local = matches!(engine_host, "localhost" | "127.0.0.1" | "::1");
     if host_is_local {
         return url;
     }
-
-    // Replace any loopback authority in the URL with the actual engine address.
-    // Handles both "localhost:PORT" and "127.0.0.1:PORT" patterns.
     let replacement = format!("{engine_host}:{engine_port}");
     url.replace(&format!("localhost:{engine_port}"), &replacement)
         .replace(&format!("127.0.0.1:{engine_port}"), &replacement)
         .replace(&format!("[::1]:{engine_port}"), &replacement)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    pub(crate) struct MockEngine {
+        pub(crate) port: u16,
+        hits: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    impl MockEngine {
+        pub(crate) async fn start(delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock engine");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            let hits_clone = Arc::clone(&hits);
+            let playback_hits = Arc::new(AtomicUsize::new(0));
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits_clone);
+                    let playback_hits = Arc::clone(&playback_hits);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let target = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        hits.lock().unwrap().push(target.clone());
+
+                        if delay > Duration::ZERO {
+                            tokio::time::sleep(delay).await;
+                        }
+
+                        let (status, body) = if target.starts_with("/ace/manifest.m3u8") {
+                            if target.contains("format=json") {
+                                if target.contains("id=err") {
+                                    ("200 OK", r#"{"error":"engine busy"}"#.to_string())
+                                } else if target.contains("id=prem") {
+                                    ("200 OK", r#"{"error":"premium required"}"#.to_string())
+                                } else {
+                                    let pid = target
+                                        .split("pid=")
+                                        .nth(1)
+                                        .and_then(|s| s.split('&').next())
+                                        .unwrap_or("p");
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"{{"response":{{"playback_url":"http://127.0.0.1:{port}/ace/m/{pid}.m3u8?access_token=tok","command_url":"http://127.0.0.1:{port}/ace/cmd?pid={pid}","stat_url":"http://127.0.0.1:{port}/ace/stat/{pid}","is_live":1}}}}"#
+                                        ),
+                                    )
+                                }
+                            } else {
+                                (
+                                    "200 OK",
+                                    "#EXTM3U\n#EXTINF:4,\nhttp://127.0.0.1:9999/seg.ts\n"
+                                        .to_string(),
+                                )
+                            }
+                        } else if target.starts_with("/ace/m/") {
+                            // The first playback URL is dead.
+                            if playback_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                ("403 Forbidden", String::new())
+                            } else {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        "#EXTM3U\n#EXTINF:4,\nhttp://127.0.0.1:{port}/seg.ts\n"
+                                    ),
+                                )
+                            }
+                        } else if target.starts_with("/seg.ts") {
+                            ("200 OK", "segment-bytes".to_string())
+                        } else if target.starts_with("/ace/cmd") {
+                            ("200 OK", "{}".to_string())
+                        } else {
+                            ("404 Not Found", String::new())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Self { port, hits, delay }
+        }
+
+        pub(crate) fn count_start(&self) -> usize {
+            self.hits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.starts_with("/ace/manifest.m3u8") && t.contains("format=json"))
+                .count()
+        }
+
+        pub(crate) fn count_stop(&self) -> usize {
+            self.hits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.starts_with("/ace/cmd") && t.contains("method=stop"))
+                .count()
+        }
+    }
+
+    /// Wait for stop commands to arrive; loopback connects can be slow.
+    async fn wait_for_stops(engine: &MockEngine, n: usize) {
+        for _ in 0..500 {
+            if engine.count_stop() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn premium_error_only_matches_engine_premium_text() {
+        assert!(is_premium_error("premium required"));
+        assert!(is_premium_error("Please activate Premium"));
+        assert!(!is_premium_error("engine busy"));
+        assert!(!is_premium_error("Engine returned HTTP 500"));
+        assert!(!is_premium_error("Engine response missing playback_url"));
+    }
+
+    #[tokio::test]
+    async fn singleflight_creates_one_engine_session_across_clones() {
+        let engine = MockEngine::start(Duration::from_millis(60)).await;
+        let mgr =
+            AcestreamSessionManager::with_limits(Duration::from_secs(5), Duration::from_secs(5));
+        let mgr2 = mgr.clone();
+        let host = "127.0.0.1";
+        let port = engine.port;
+        let (a, b) = tokio::join!(
+            mgr.get_or_create(host, port, "abc123", Some("abc123"), None),
+            mgr2.get_or_create(host, port, "abc123", Some("abc123"), None)
+        );
+        let a = a.expect("first session");
+        let b = b.expect("second session");
+        assert_eq!(a.pid, b.pid, "simultaneous requests must share one session");
+        assert_eq!(engine.count_start(), 1);
+        assert_eq!(mgr.list_sessions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn viewer_session_is_never_stale_and_one_leaving_keeps_other() {
+        let engine = MockEngine::start(Duration::ZERO).await;
+        let mgr = AcestreamSessionManager::with_limits(
+            Duration::from_millis(60),
+            Duration::from_millis(30),
+        );
+        let session = mgr
+            .get_or_create("127.0.0.1", engine.port, "viewer", Some("viewer"), None)
+            .await
+            .expect("session");
+
+        mgr.increment_client(&session);
+        mgr.increment_client(&session);
+        tokio::time::sleep(Duration::from_millis(80)).await; // beyond stale TTL
+        let again = mgr
+            .get_or_create("127.0.0.1", engine.port, "viewer", Some("viewer"), None)
+            .await
+            .expect("existing session");
+        assert_eq!(
+            again.pid, session.pid,
+            "session with viewers must not be stale"
+        );
+        assert_eq!(engine.count_start(), 1);
+
+        mgr.spawn_reaper();
+        mgr.release_client(&session);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            engine.count_stop(),
+            0,
+            "one viewer leaving must not stop the stream"
+        );
+        assert_eq!(mgr.list_sessions().len(), 1);
+        assert_eq!(mgr.list_sessions()[0]["client_count"], 1);
+
+        mgr.release_client(&session);
+        // A reconnect within the grace time reuses the engine session.
+        let back = mgr
+            .get_or_create("127.0.0.1", engine.port, "viewer", Some("viewer"), None)
+            .await
+            .expect("session");
+        assert_eq!(back.pid, session.pid);
+        wait_for_stops(&engine, 1).await;
+        assert_eq!(
+            engine.count_stop(),
+            1,
+            "last viewer leaving stops after grace"
+        );
+        assert!(mgr.list_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_creator_does_not_wedge_the_id() {
+        let engine = MockEngine::start(Duration::from_millis(80)).await;
+        let mgr =
+            AcestreamSessionManager::with_limits(Duration::from_secs(5), Duration::from_secs(5));
+        let port = engine.port;
+        let first = tokio::time::timeout(
+            Duration::from_millis(20),
+            mgr.get_or_create("127.0.0.1", port, "c", Some("c"), None),
+        )
+        .await;
+        assert!(first.is_err(), "first creator is cancelled");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mgr.get_or_create("127.0.0.1", port, "c", Some("c"), None),
+        )
+        .await
+        .expect("must not hang")
+        .expect("session");
+    }
+
+    #[tokio::test]
+    async fn replaced_session_is_stopped_when_its_last_viewer_leaves() {
+        let engine = MockEngine::start(Duration::ZERO).await;
+        let mgr =
+            AcestreamSessionManager::with_limits(Duration::from_secs(5), Duration::from_secs(5));
+        let old = mgr
+            .get_or_create("127.0.0.1", engine.port, "r", Some("r"), None)
+            .await
+            .expect("session");
+        mgr.increment_client(&old);
+        mgr.invalidate_session(&old);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(engine.count_stop(), 0, "still watched");
+        mgr.release_client(&old);
+        wait_for_stops(&engine, 1).await;
+        assert_eq!(engine.count_stop(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_manifest_only_session_is_reaped_after_grace() {
+        let engine = MockEngine::start(Duration::ZERO).await;
+        let mgr =
+            AcestreamSessionManager::with_limits(Duration::from_millis(50), Duration::from_secs(5));
+        mgr.get_or_create("127.0.0.1", engine.port, "idle", Some("idle"), None)
+            .await
+            .expect("session");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        mgr.reap_idle_once().await;
+        assert!(mgr.list_sessions().is_empty());
+        assert_eq!(engine.count_stop(), 1);
+        mgr.reap_idle_once().await;
+        assert_eq!(engine.count_stop(), 1, "reaper must not stop twice");
+    }
+
+    #[tokio::test]
+    async fn generic_engine_error_is_not_premium_fallback() {
+        let engine = MockEngine::start(Duration::ZERO).await;
+        let mgr =
+            AcestreamSessionManager::with_limits(Duration::from_secs(5), Duration::from_secs(5));
+        let err = mgr
+            .get_or_create("127.0.0.1", engine.port, "x", Some("err"), None)
+            .await
+            .expect_err("generic error must fail");
+        assert_eq!(err, "engine busy");
+
+        let prem = mgr
+            .get_or_create("127.0.0.1", engine.port, "y", Some("prem"), None)
+            .await
+            .expect("premium error falls back to free mode");
+        assert!(prem.is_free_mode);
+    }
 }

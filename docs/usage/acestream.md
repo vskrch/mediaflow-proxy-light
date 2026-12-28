@@ -9,9 +9,9 @@ The proxy sits between your player and a local (or remote) **Acestream engine**:
 1. Your player requests `/proxy/acestream/manifest.m3u8?id=<infohash>`.
 2. The proxy calls the engine's JSON API to start a playback session and obtain a `playback_url` with an `access_token`.
 3. The proxy fetches and rewrites the HLS manifest, replacing engine-internal URLs with proxy URLs.
-4. Your player fetches segments through `/proxy/acestream/stream`, which the proxy fetches from the engine's getstream endpoint.
+4. Your player fetches segments through `/proxy/acestream/segment.ts`. Players that want one MPEG-TS stream use `/proxy/acestream/stream` instead.
 
-When the last client disconnects, the proxy sends a stop command to the engine (with a 30-second grace period to handle player reconnects and probing).
+All viewers of one id share one engine session. A session without viewers or requests is stopped at the engine after a 30-second grace period, which covers player reconnects and probing.
 
 ## Prerequisites
 
@@ -45,16 +45,16 @@ When the last client disconnects, the proxy sends a stop command to the engine (
 
 ```bash
 # VLC / mpv — HLS manifest
-vlc "http://localhost:8888/proxy/acestream/manifest.m3u8?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=changeme"
+vlc "http://localhost:8888/proxy/acestream/manifest.m3u8?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=choose-a-long-secret"
 
-mpv "http://localhost:8888/proxy/acestream/manifest.m3u8?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=changeme"
+mpv "http://localhost:8888/proxy/acestream/manifest.m3u8?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=choose-a-long-secret"
 ```
 
 ### MPEG-TS (for players with better TS support)
 
 ```bash
 # Direct MPEG-TS stream
-vlc "http://localhost:8888/proxy/acestream/stream?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=changeme"
+vlc "http://localhost:8888/proxy/acestream/stream?id=dd1e67078381739d14beca697356ab76d49d1a6d&api_password=choose-a-long-secret"
 ```
 
 ### Kodi
@@ -66,7 +66,7 @@ In Kodi, add the manifest URL as a live IPTV source or use the Acestream Kodi pl
 Stremio addons that resolve Acestream streams can use:
 
 ```
-http://<proxy-host>:8888/proxy/acestream/manifest.m3u8?id={infohash}&api_password=changeme
+http://<proxy-host>:8888/proxy/acestream/manifest.m3u8?id={infohash}&api_password=choose-a-long-secret
 ```
 
 ## Remote engine
@@ -111,7 +111,7 @@ The proxy handles both automatically:
 ## Session status
 
 ```bash
-curl "http://localhost:8888/proxy/acestream/status?api_password=changeme"
+curl "http://localhost:8888/proxy/acestream/status?api_password=choose-a-long-secret"
 ```
 
 Returns the list of active sessions with infohash, client count, and session age.

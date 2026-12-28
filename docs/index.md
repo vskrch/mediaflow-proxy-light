@@ -7,11 +7,13 @@ MediaFlow Proxy Light is a high-performance streaming proxy written in Rust — 
 ```bash
 docker run -d \
   -p 8888:8888 \
-  -e APP__AUTH__API_PASSWORD=your-secure-password \
+  -e APP__AUTH__API_PASSWORD=choose-a-long-secret \
   ghcr.io/mhdzumair/mediaflow-proxy-light:latest
 ```
 
-Open the URL generator at `http://localhost:8888/` and the health endpoint at `http://localhost:8888/health`.
+Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead.
+
+Open the web UI at `http://localhost:8888/` and the health endpoint at `http://localhost:8888/health`.
 
 ## Where to read next
 

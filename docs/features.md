@@ -5,8 +5,8 @@
 - **HLS (M3U8)** manifest and segment proxying with real-time URL rewriting
 - **MPEG-DASH (MPD)** — manifest processing, DASH-to-HLS conversion, ClearKey DRM decryption
 - **Generic HTTP(S) stream** proxy with range-request (seeking) support
-- Smart **pre-buffering** for HLS and DASH streams (enabled by default)
-- On-the-fly **transcoding** to browser-compatible fMP4 (H.264 + AAC) via FFmpeg, with GPU acceleration support
+- **Pre-buffering** for HLS streams (enabled by default). DASH pre-buffering is not active.
+- **Transcoding** to fMP4 (H.264 + AAC) via FFmpeg. Optional: needs a build with `--features transcode`.
 
 ## EPG Proxy
 
@@ -30,7 +30,7 @@
 - **Acestream P2P proxy** — HLS manifest or MPEG-TS output, stream multiplexing, session management
 - **Telegram MTProto proxy** — high-speed parallel chunk downloads with full seeking support
 
-## Video Extractors (24 hosts)
+## Video Extractors (25 hosts)
 
 Extract direct stream URLs from video hosting services via `/extractor/video?host=<name>&d=<url>`.
 
@@ -44,6 +44,7 @@ Extract direct stream URLs from video hosting services via `/extractor/video?hos
 | `filemoon` | `streamtape` | `vidoza` |
 | `gupload` | `streamwish` | `vixcloud` |
 | `livetv` | `supervideo` | `voe` |
+| `streamhg` | | |
 
 Host names are **case-insensitive**. See [Video extractor](usage/extractor.md) for details.
 
@@ -75,19 +76,19 @@ Host names are **case-insensitive**. See [Video extractor](usage/extractor.md) f
 
 Commercial DRM (Widevine, PlayReady, FairPlay) is not supported — see [Limitations](reference/limitations.md).
 
-## Pre-buffering (HLS & DASH)
+## Pre-buffering
 
-| Feature | HLS | DASH |
-|---------|-----|------|
-| Enabled by default | Yes | Yes |
-| Smart variant selection | Yes | Yes |
-| Live stream support | Yes | Yes |
-| VOD support | Yes | Yes |
-| Inactivity cleanup | Yes (60 s) | Yes (60 s) |
+HLS only, enabled by default. DASH pre-buffering is not active.
+
+## Not supported
+
+- Redis: there is no Redis cache backend. Caches are in process memory.
+- `remux_to_ts`: DASH segments stay fMP4.
+- `stream_transformer`: accepted by `/generate_url` but not applied.
 
 ## Performance
 
-- Single Rust binary with no runtime interpreter overhead
-- `moka` in-process TTL cache (optional Redis for distributed deployments)
-- Native TLS via the OS stack (SecureTransport on macOS, OpenSSL on Linux) to avoid JA3/JA4 fingerprint blocks on CDN-protected sources
-- CPU/memory usage significantly lower than the Python equivalent at equivalent concurrency — see [Benchmark](benchmark.md)
+- Single Rust binary with no interpreter overhead
+- In-process `moka` cache
+- TLS by rustls with bundled CA roots by default (`tls-native` is an optional build feature)
+- Lower CPU and memory use than the Python version, see [Benchmark](benchmark.md)

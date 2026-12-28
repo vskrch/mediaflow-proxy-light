@@ -20,7 +20,7 @@ The proxy's built-in web UI includes a **Session String Generator** that handles
 
 1. Start the proxy and open the web UI — on Android, tap **Open in Browser** in the app; on other platforms, navigate to `http://localhost:8888`.
 2. Go to the **URL Generator** page and select the **Telegram** tab at the top.
-3. If you have an API password set, enter it when prompted.
+3. If you have an API password set, type it in the page's API password field.
 4. Scroll down past the URL generator to the **Session String Generator** section.
 5. Fill in the three fields:
     - **API ID** — the number from my.telegram.org
@@ -52,7 +52,7 @@ Add the three variables to your `docker run` command or Compose file:
 
 ```bash
 docker run -d \
-  -e APP__AUTH__API_PASSWORD=your-password \
+  -e APP__AUTH__API_PASSWORD=choose-a-long-secret \
   -e APP__TELEGRAM__API_ID=12345678 \
   -e APP__TELEGRAM__API_HASH=abcdef1234567890abcdef1234567890 \
   -e APP__TELEGRAM__SESSION_STRING="<session string>" \
@@ -76,13 +76,13 @@ max_connections = 8
 Once the proxy has restarted with the credentials, check the connection status:
 
 ```
-http://localhost:8888/proxy/telegram/status?api_password=your-password
+http://localhost:8888/proxy/telegram/status?api_password=choose-a-long-secret
 ```
 
-A healthy response looks like:
+`status` is `connected`, `not_connected` or `disabled`. A healthy response looks like:
 
 ```json
-{ "connected": true, "session": "active" }
+{ "status": "connected", "connected": true, "configured": true, "session_file": "..." }
 ```
 
 ---
@@ -117,6 +117,12 @@ All modes also accept `api_password` when authentication is enabled.
 #### Why modes 2–4 are better than `file_id` alone
 
 A `file_id` contains a `file_reference` that is tied to the bot session that issued it — it expires and cannot be refreshed from a different session. When you supply `chat_id` + `message_id` (or `document_id`), the proxy fetches the message directly via MTProto and obtains a fresh reference from your own session, which never produces a *file reference expired* error.
+
+A `Range` starting past the end of the file, or `bytes=-0`, gets `416`.
+
+Lookup errors: `404` when Telegram says the message or chat does not exist, `403` for a private chat, `503` with `Retry-After` on a flood wait, `502` for network and other Telegram errors.
+
+With WARP on, Telegram connects through the WARP proxy.
 
 ### Examples
 

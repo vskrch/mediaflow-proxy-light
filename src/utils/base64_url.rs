@@ -10,7 +10,8 @@ use base64::{
 ///
 /// Returns `true` if:
 /// - The string does not start with a URL scheme (http, https, ftp, ftps)
-/// - All characters belong to the base64 alphabet (A-Z a-z 0-9 + / =)
+/// - All characters belong to the base64 alphabet (standard or URL-safe,
+///   padded or unpadded: A-Z a-z 0-9 + / - _ =)
 /// - The string is at least 10 characters long
 pub fn is_base64_url(url: &str) -> bool {
     if url.starts_with("http://")
@@ -26,7 +27,7 @@ pub fn is_base64_url(url: &str) -> bool {
     }
 
     url.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
 }
 
 /// Try to decode a (possibly URL-safe) base64 string as a URL.
@@ -99,5 +100,15 @@ mod tests {
     #[test]
     fn test_too_short() {
         assert!(!is_base64_url("abc"));
+    }
+
+    #[test]
+    fn test_is_base64_url_accepts_url_safe_and_unpadded() {
+        let encoded = encode_url_to_base64("https://example.com/a?x=1&y=2");
+        assert!(!encoded.contains('='));
+        assert!(is_base64_url(&encoded));
+        // Standard alphabet with characters that differ in URL-safe encoding.
+        assert!(is_base64_url("aHR0cDovL2V4YW1wbGUuY29tLz8/Pz8/Pz8/"));
+        assert!(is_base64_url("-_8AAAAAAAAAAAAAAAAA"));
     }
 }

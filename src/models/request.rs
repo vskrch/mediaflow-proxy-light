@@ -51,6 +51,7 @@ pub const SUPPORTED_RESPONSE_HEADERS: &[&str] = &[
     "etag",
     "cache-control",
     "expires",
+    "retry-after",
 ];
 
 pub const SUPPORTED_REQUEST_HEADERS: &[&str] = &["range", "if-range"];

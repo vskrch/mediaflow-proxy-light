@@ -15,68 +15,47 @@
 //! Subsequent manifest/segment fetches use that URL directly.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use actix_web::{web, HttpRequest, HttpResponse};
 use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
-use urlencoding::encode as url_encode;
 
 use crate::{
+    auth::encryption::ProxyData,
     config::Config,
     error::{AppError, AppResult},
     proxy::stream::StreamManager,
+    utils::child_url::{request_headers_from_proxy_data, ChildUrl},
     utils::url::public_proxy_base_url,
 };
 
-use super::session::AcestreamSessionManager;
+use super::session::{AcestreamSession, AcestreamSessionManager};
 
 // ---------------------------------------------------------------------------
-// Stop-on-drop stream wrapper
-//
-// Wraps an upstream Stream and fires a one-shot channel when the stream
-// ends normally *or* is dropped (client disconnected). The channel receiver
-// is held by a background task that calls the acestream engine stop command.
+// Viewer guard
 // ---------------------------------------------------------------------------
 
-struct StopNotifyStream<S> {
-    inner: Pin<Box<S>>,
-    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+/// Counts one viewer for as long as it lives, including while the upstream
+/// request is still being opened.
+struct Viewer {
+    manager: AcestreamSessionManager,
+    session: AcestreamSession,
 }
 
-impl<S> StopNotifyStream<S> {
-    fn new(inner: S, stop_tx: tokio::sync::oneshot::Sender<()>) -> Self {
+impl Viewer {
+    fn new(manager: &AcestreamSessionManager, session: AcestreamSession) -> Self {
+        manager.increment_client(&session);
         Self {
-            inner: Box::pin(inner),
-            stop_tx: Some(stop_tx),
-        }
-    }
-    fn signal(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+            manager: manager.clone(),
+            session,
         }
     }
 }
 
-impl<S: Stream + Unpin> Stream for StopNotifyStream<S> {
-    type Item = S::Item;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(None) => {
-                this.signal();
-                Poll::Ready(None)
-            }
-            other => other,
-        }
-    }
-}
-
-impl<S> Drop for StopNotifyStream<S> {
+impl Drop for Viewer {
     fn drop(&mut self) {
-        self.signal();
+        self.manager.release_client(&self.session);
     }
 }
 
@@ -87,6 +66,7 @@ impl<S> Drop for StopNotifyStream<S> {
 pub async fn acestream_manifest_handler(
     req: HttpRequest,
     stream_manager: web::Data<StreamManager>,
+    proxy_data: web::ReqData<ProxyData>,
     config: web::Data<Arc<Config>>,
     session_mgr: web::Data<AcestreamSessionManager>,
 ) -> AppResult<HttpResponse> {
@@ -108,9 +88,9 @@ pub async fn acestream_manifest_handler(
     let engine_port = config.acestream.port;
     let engine_token = config.acestream.access_token.as_deref();
 
-    let api_password = query.get("api_password").cloned().unwrap_or_default();
-
     let base_url = public_proxy_base_url(&req, &config.server.path);
+    let child_url = ChildUrl::new(&base_url, &config.auth.api_password, &proxy_data);
+    let pass_headers = request_headers_from_proxy_data(&proxy_data);
 
     tracing::info!("Acestream manifest: infohash={infohash}");
 
@@ -129,8 +109,6 @@ pub async fn acestream_manifest_handler(
             AppError::Acestream(format!("Session init failed: {e}"))
         })?;
 
-    tracing::debug!("Acestream playback_url: {}", session.playback_url);
-
     if is_head {
         return Ok(HttpResponse::Ok()
             .content_type("application/vnd.apple.mpegurl")
@@ -138,63 +116,25 @@ pub async fn acestream_manifest_handler(
             .finish());
     }
 
-    // Retry once on 403 (stale access_token)
-    if let Some(attempt) = (0..2u8).next() {
-        let raw = stream_manager
-            .fetch_bytes(session.playback_url.clone(), HeaderMap::new())
-            .await;
+    let raw = fetch_manifest_with_retry(
+        &stream_manager,
+        &session_mgr,
+        engine_host,
+        engine_port,
+        &infohash,
+        content_id.as_deref(),
+        engine_token,
+        session,
+    )
+    .await?;
 
-        match raw {
-            Err(e) if attempt == 0 => {
-                let msg = e.to_string();
-                if msg.contains("403") || msg.contains("Forbidden") {
-                    tracing::warn!("Acestream manifest 403, invalidating session");
-                    session_mgr.invalidate(&infohash);
-                    // Reinit session on next loop iteration
-                    let new_session = session_mgr
-                        .get_or_create(
-                            engine_host,
-                            engine_port,
-                            &infohash,
-                            content_id.as_deref(),
-                            engine_token,
-                        )
-                        .await
-                        .map_err(|e| AppError::Acestream(format!("Session reinit failed: {e}")))?;
-                    let raw2 = stream_manager
-                        .fetch_bytes(new_session.playback_url.clone(), HeaderMap::new())
-                        .await
-                        .map_err(|e| AppError::Acestream(format!("Manifest fetch failed: {e}")))?;
-                    let manifest_text = String::from_utf8_lossy(&raw2);
-                    let rewritten = rewrite_acestream_manifest(
-                        &manifest_text,
-                        &base_url,
-                        &infohash,
-                        &api_password,
-                    );
-                    return Ok(HttpResponse::Ok()
-                        .content_type("application/vnd.apple.mpegurl")
-                        .insert_header(("cache-control", "no-cache, no-store"))
-                        .body(rewritten));
-                }
-                return Err(AppError::Acestream(format!("Manifest fetch failed: {msg}")));
-            }
-            Err(e) => {
-                return Err(AppError::Acestream(format!("Manifest fetch failed: {e}")));
-            }
-            Ok(raw) => {
-                let manifest_text = String::from_utf8_lossy(&raw);
-                let rewritten =
-                    rewrite_acestream_manifest(&manifest_text, &base_url, &infohash, &api_password);
-                return Ok(HttpResponse::Ok()
-                    .content_type("application/vnd.apple.mpegurl")
-                    .insert_header(("cache-control", "no-cache, no-store"))
-                    .body(rewritten));
-            }
-        }
-    }
-
-    unreachable!()
+    let manifest_text = String::from_utf8_lossy(&raw);
+    let rewritten =
+        rewrite_acestream_manifest(&manifest_text, &child_url, &infohash, &pass_headers);
+    Ok(HttpResponse::Ok()
+        .content_type("application/vnd.apple.mpegurl")
+        .insert_header(("cache-control", "no-cache, no-store"))
+        .body(rewritten))
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +144,7 @@ pub async fn acestream_manifest_handler(
 pub async fn acestream_stream_handler(
     req: HttpRequest,
     stream_manager: web::Data<StreamManager>,
+    proxy_data: web::ReqData<ProxyData>,
     config: web::Data<Arc<Config>>,
     session_mgr: web::Data<AcestreamSessionManager>,
 ) -> AppResult<HttpResponse> {
@@ -254,20 +195,24 @@ pub async fn acestream_stream_handler(
         }
 
         let base_url = public_proxy_base_url(&req, &config.server.path);
-        let api_password = query.get("api_password").cloned().unwrap_or_default();
+        let child_url = ChildUrl::new(&base_url, &config.auth.api_password, &proxy_data);
+        let pass_headers = request_headers_from_proxy_data(&proxy_data);
 
-        tracing::debug!("Acestream free mode manifest URL: {}", session.playback_url);
-        let raw = stream_manager
-            .fetch_bytes(session.playback_url.clone(), HeaderMap::new())
-            .await
-            .map_err(|e| {
-                tracing::warn!("Acestream free mode manifest fetch failed: {e}");
-                AppError::Acestream(format!("Manifest fetch failed: {e}"))
-            })?;
+        let raw = fetch_manifest_with_retry(
+            &stream_manager,
+            &session_mgr,
+            engine_host,
+            engine_port,
+            &infohash,
+            content_id.as_deref(),
+            engine_token,
+            session,
+        )
+        .await?;
 
         let manifest_text = String::from_utf8_lossy(&raw);
         let rewritten =
-            rewrite_acestream_manifest(&manifest_text, &base_url, &infohash, &api_password);
+            rewrite_acestream_manifest(&manifest_text, &child_url, &infohash, &pass_headers);
 
         return Ok(HttpResponse::Ok()
             .content_type("application/vnd.apple.mpegurl")
@@ -275,63 +220,118 @@ pub async fn acestream_stream_handler(
             .body(rewritten));
     }
 
-    // Premium mode: use getstream.
-    // Mirror Python's approach: always include id/infohash + pid explicitly.
-    // Also forward any access_token from the engine's playback_url for
-    // premium engines that require it.
-    let ts_url = playback_to_getstream(
-        &session.playback_url,
-        engine_host,
-        engine_port,
-        &infohash,
-        content_id.as_deref(),
-        &session.pid,
-    );
-
-    tracing::debug!("Acestream getstream url: {ts_url}");
-
     if is_head {
         return Ok(HttpResponse::Ok().content_type("video/mp2t").finish());
     }
 
-    // Register this client BEFORE opening the upstream connection so that a
-    // concurrent disconnect from another client cannot race and decrement the
-    // counter to zero (triggering an engine stop) while this client is still
-    // setting up.  If open_ts_stream fails we undo the increment.
-    session_mgr.increment_client(&infohash);
+    // Premium mode: open getstream, recreating the session once on failure.
+    let (viewer, raw_stream) = open_ts_with_retry(
+        &session_mgr,
+        engine_host,
+        engine_port,
+        &infohash,
+        content_id.as_deref(),
+        engine_token,
+        session,
+    )
+    .await?;
 
-    // Stream the live MPEG-TS response chunk-by-chunk using a no-timeout client.
-    // The main stream_manager client has a request_timeout_factor that limits
-    // requests to connect_timeout × factor seconds — fine for CDN segments but
-    // fatal for a live stream that runs indefinitely.
-    let raw_stream = match session_mgr.open_ts_stream(&ts_url).await {
-        Ok(s) => s,
-        Err(e) => {
-            session_mgr.release_client(&infohash).await;
-            return Err(AppError::Acestream(format!(
-                "Engine stream request failed: {e}"
-            )));
-        }
-    };
-
-    let mapped_stream = raw_stream.map(|r| r.map_err(AppError::Acestream));
-
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let session_mgr_clone = session_mgr.clone();
-    let infohash_clone = infohash.clone();
-    tokio::spawn(async move {
-        let _ = stop_rx.await;
-        tracing::info!("Acestream client disconnected — releasing session {infohash_clone:.16}");
-        session_mgr_clone.release_client(&infohash_clone).await;
+    // The guard lives in the stream, so it is released when the response ends
+    // or the client leaves.
+    let stream = raw_stream.map(move |r| {
+        let _keep = &viewer;
+        r.map_err(AppError::Acestream)
     });
-
-    let wrapped = StopNotifyStream::new(mapped_stream, stop_tx);
-    let response_stream = crate::proxy::stream::ResponseStream::new(wrapped);
+    let response_stream = crate::proxy::stream::ResponseStream::new(stream);
 
     Ok(HttpResponse::Ok()
         .content_type("video/mp2t")
         .insert_header(("cache-control", "no-cache, no-store"))
         .streaming(response_stream))
+}
+
+/// Fetch the engine's HLS manifest, recreating the session once on failure.
+/// The fetch counts as a viewer: an engine that is still prebuffering may
+/// answer only after the grace time.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_manifest_with_retry(
+    stream_manager: &StreamManager,
+    session_mgr: &AcestreamSessionManager,
+    engine_host: &str,
+    engine_port: u16,
+    infohash: &str,
+    content_id: Option<&str>,
+    engine_token: Option<&str>,
+    session: AcestreamSession,
+) -> AppResult<bytes::Bytes> {
+    let viewer = Viewer::new(session_mgr, session);
+    let url = viewer.session.playback_url.clone();
+    if let Ok(raw) = stream_manager.fetch_bytes(url, HeaderMap::new()).await {
+        return Ok(raw);
+    }
+    tracing::warn!("Acestream manifest fetch from {engine_host} failed; recreating session once");
+    session_mgr.invalidate_session(&viewer.session);
+    drop(viewer);
+    let new_session = session_mgr
+        .get_or_create(engine_host, engine_port, infohash, content_id, engine_token)
+        .await
+        .map_err(|e| AppError::Acestream(format!("Session reinit failed: {e}")))?;
+    let viewer = Viewer::new(session_mgr, new_session);
+    let url = viewer.session.playback_url.clone();
+    stream_manager
+        .fetch_bytes(url, HeaderMap::new())
+        .await
+        .map_err(|_| AppError::Acestream("Manifest fetch failed".into()))
+}
+
+async fn open_ts_with_retry(
+    session_mgr: &AcestreamSessionManager,
+    engine_host: &str,
+    engine_port: u16,
+    infohash: &str,
+    content_id: Option<&str>,
+    engine_token: Option<&str>,
+    session: AcestreamSession,
+) -> AppResult<(Viewer, impl Stream<Item = Result<bytes::Bytes, String>>)> {
+    let ts_url = playback_to_getstream(
+        &session.playback_url,
+        engine_host,
+        engine_port,
+        infohash,
+        content_id,
+        &session.pid,
+    );
+    let viewer = Viewer::new(session_mgr, session);
+    match session_mgr.open_ts_stream(&ts_url).await {
+        Ok(stream) => Ok((viewer, stream)),
+        Err(first_err) => {
+            tracing::warn!("Acestream getstream failed ({first_err}); recreating session once");
+            session_mgr.invalidate_session(&viewer.session);
+            drop(viewer);
+            let new_session = session_mgr
+                .get_or_create(engine_host, engine_port, infohash, content_id, engine_token)
+                .await
+                .map_err(|e| AppError::Acestream(format!("Session reinit failed: {e}")))?;
+            let ts_url = playback_to_getstream(
+                &new_session.playback_url,
+                engine_host,
+                engine_port,
+                infohash,
+                content_id,
+                &new_session.pid,
+            );
+            let viewer = Viewer::new(session_mgr, new_session);
+            match session_mgr.open_ts_stream(&ts_url).await {
+                Ok(stream) => Ok((viewer, stream)),
+                Err(e) => {
+                    session_mgr.invalidate_session(&viewer.session);
+                    Err(AppError::Acestream(format!(
+                        "Engine stream request failed: {e}"
+                    )))
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,18 +342,22 @@ pub async fn acestream_segment_handler(
     req: HttpRequest,
     stream_manager: web::Data<StreamManager>,
     _config: web::Data<Arc<Config>>,
+    session_mgr: web::Data<AcestreamSessionManager>,
 ) -> AppResult<HttpResponse> {
+    let is_head = req.method() == actix_web::http::Method::HEAD;
     let query: HashMap<String, String> =
         web::Query::<HashMap<String, String>>::from_query(req.query_string())
             .map(|q| q.into_inner())
             .unwrap_or_default();
 
+    if let Some(infohash) = query.get("infohash").or_else(|| query.get("id")) {
+        session_mgr.touch_session(infohash);
+    }
+
     let segment_url = query
         .get("d")
         .cloned()
         .ok_or_else(|| AppError::BadRequest("Missing d (segment URL) param".into()))?;
-
-    tracing::debug!("Acestream segment: {segment_url}");
 
     let mime = if segment_url.contains(".m4s") || segment_url.contains(".mp4") {
         "video/mp4"
@@ -361,24 +365,57 @@ pub async fn acestream_segment_handler(
         "video/mp2t"
     };
 
-    let body = stream_manager
-        .fetch_bytes(segment_url.clone(), HeaderMap::new())
+    let (status, headers, stream) = stream_manager
+        .create_stream(segment_url, HeaderMap::new(), is_head)
         .await
-        .map_err(|e| AppError::Acestream(format!("Segment fetch failed: {e}")))?;
+        .map_err(|_| AppError::Acestream("Segment fetch failed".into()))?;
+    let code = actix_web::http::StatusCode::from_u16(status.as_u16())
+        .ok()
+        .filter(|c| c.is_success())
+        .ok_or_else(|| {
+            AppError::Acestream(format!("Segment fetch returned HTTP {}", status.as_u16()))
+        })?;
+    let length = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
 
-    Ok(HttpResponse::Ok().content_type(mime).body(body))
+    let mut resp = HttpResponse::build(code);
+    resp.content_type(mime);
+    match stream {
+        Some(stream) => {
+            if let Some(len) = length {
+                resp.no_chunking(len);
+            }
+            Ok(resp.streaming(crate::proxy::stream::ResponseStream::new(stream)))
+        }
+        None => Ok(match length {
+            // A sized empty stream keeps the upstream Content-Length on HEAD.
+            Some(len) => {
+                resp.no_chunking(len);
+                resp.streaming(futures::stream::empty::<Result<bytes::Bytes, AppError>>())
+            }
+            None => resp.finish(),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Status handler
 // ---------------------------------------------------------------------------
 
-pub async fn acestream_status_handler(config: web::Data<Arc<Config>>) -> AppResult<HttpResponse> {
+pub async fn acestream_status_handler(
+    config: web::Data<Arc<Config>>,
+    session_mgr: web::Data<AcestreamSessionManager>,
+) -> AppResult<HttpResponse> {
+    let sessions = session_mgr.list_sessions();
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "enabled": true,
         "engine_host": config.acestream.host,
         "engine_port": config.acestream.port,
         "engine_url": format!("http://{}:{}/", config.acestream.host, config.acestream.port),
+        "session_count": sessions.len(),
+        "sessions": sessions,
     })))
 }
 
@@ -416,8 +453,10 @@ fn playback_to_getstream(
         }
     };
 
-    let mut url =
-        format!("http://{engine_host}:{engine_port}/ace/getstream?{id_key}={id_val}&pid={pid}");
+    let mut url = format!(
+        "http://{engine_host}:{engine_port}/ace/getstream?{id_key}={}&pid={pid}",
+        urlencoding::encode(id_val)
+    );
 
     // Forward access_token from the engine's playback_url if present
     // (required by premium / some Android builds).
@@ -443,24 +482,24 @@ fn extract_query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 
 fn rewrite_acestream_manifest(
     manifest: &str,
-    base_url: &str,
+    child_url: &ChildUrl,
     infohash: &str,
-    api_password: &str,
+    headers: &HashMap<String, String>,
 ) -> String {
     let mut out = String::with_capacity(manifest.len() + 512);
+    let mut query_params = HashMap::new();
+    query_params.insert("infohash".to_string(), infohash.to_string());
 
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let mut params = format!(
-                "d={}&infohash={}",
-                url_encode(trimmed),
-                url_encode(infohash)
+            let segment_url = child_url.build_or_plain(
+                "/proxy/acestream/segment.ts",
+                trimmed,
+                &query_params,
+                headers,
             );
-            if !api_password.is_empty() {
-                params.push_str(&format!("&api_password={}", url_encode(api_password)));
-            }
-            out.push_str(&format!("{base_url}/proxy/acestream/segment.ts?{params}"));
+            out.push_str(&segment_url);
         } else {
             out.push_str(line);
         }
@@ -468,4 +507,162 @@ fn rewrite_acestream_manifest(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acestream::session::tests::MockEngine;
+    use crate::auth::{encryption::EncryptionHandler, middleware::AuthMiddleware};
+    use actix_web::{test as web_test, App};
+
+    fn child_url(password: &str, exp: Option<u64>, ip: Option<&str>) -> ChildUrl {
+        let proxy_data = ProxyData {
+            destination: String::new(),
+            query_params: None,
+            request_headers: Some(serde_json::json!({"Referer": "https://site.example/"})),
+            response_headers: None,
+            exp,
+            ip: ip.map(str::to_string),
+        };
+        ChildUrl::new("https://proxy.example/prefix", password, &proxy_data)
+    }
+
+    #[actix_web::test]
+    async fn encrypted_links_reach_segments_and_dead_playback_url_is_recreated_once() {
+        let engine = MockEngine::start(std::time::Duration::ZERO).await;
+        let mut config = Config::from_env().expect("config");
+        config.acestream.host = "127.0.0.1".into();
+        config.acestream.port = engine.port;
+        config.auth.api_password = "secret".into();
+        config.server.path = String::new();
+        let config = Arc::new(config);
+        let manager = AcestreamSessionManager::new();
+
+        let app = web_test::init_service(
+            App::new()
+                .app_data(web::Data::new(StreamManager::new(config.proxy.clone())))
+                .app_data(web::Data::new(config.clone()))
+                .app_data(web::Data::new(manager.clone()))
+                .wrap(AuthMiddleware::new("secret".into()))
+                .service(
+                    web::scope("/proxy/acestream")
+                        .route("/manifest.m3u8", web::get().to(acestream_manifest_handler))
+                        .route("/segment.ts", web::get().to(acestream_segment_handler))
+                        .route("/segment.ts", web::head().to(acestream_segment_handler))
+                        .route("/status", web::get().to(acestream_status_handler)),
+                ),
+        )
+        .await;
+
+        let req = web_test::TestRequest::get()
+            .uri("/proxy/acestream/manifest.m3u8?id=abc&api_password=secret")
+            .to_request();
+        let resp = web_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(engine.count_start(), 2, "one re-creation");
+        let body = String::from_utf8(web_test::read_body(resp).await.to_vec()).unwrap();
+        let link = body.lines().find(|l| l.starts_with("http")).unwrap();
+        let path = &link[link.find("/_token_").unwrap()..];
+
+        let req = web_test::TestRequest::get().uri(path).to_request();
+        let resp = web_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(&web_test::read_body(resp).await[..], b"segment-bytes");
+
+        let req = web_test::TestRequest::default()
+            .method(actix_web::http::Method::HEAD)
+            .uri(path)
+            .to_request();
+        let resp = web_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        use actix_web::body::{BodySize, MessageBody};
+        assert_eq!(resp.response().body().size(), BodySize::Sized(13));
+
+        let req = web_test::TestRequest::get()
+            .uri("/proxy/acestream/status?api_password=secret")
+            .to_request();
+        let status: serde_json::Value = web_test::call_and_read_body_json(&app, req).await;
+        assert_eq!(status["sessions"][0]["infohash"], "abc");
+    }
+
+    /// An engine that prebuffers for longer than the grace time must not have
+    /// the session it is preparing stopped under it.
+    #[actix_web::test]
+    async fn slow_first_manifest_keeps_its_session() {
+        for (route, id) in [("manifest.m3u8", "abc"), ("stream", "prem")] {
+            let engine = MockEngine::start(std::time::Duration::from_millis(900)).await;
+            let mut config = Config::from_env().expect("config");
+            config.acestream.host = "127.0.0.1".into();
+            config.acestream.port = engine.port;
+            config.auth.api_password = String::new();
+            let config = Arc::new(config);
+            let manager = AcestreamSessionManager::with_limits(
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_secs(30),
+            );
+            manager.spawn_reaper();
+            let app = web_test::init_service(
+                App::new()
+                    .app_data(web::Data::new(StreamManager::new(config.proxy.clone())))
+                    .app_data(web::Data::new(config.clone()))
+                    .app_data(web::Data::new(manager.clone()))
+                    .wrap(AuthMiddleware::new(String::new()))
+                    .route("/manifest.m3u8", web::get().to(acestream_manifest_handler))
+                    .route("/stream", web::get().to(acestream_stream_handler)),
+            )
+            .await;
+            let req = web_test::TestRequest::get()
+                .uri(&format!("/{route}?id={id}"))
+                .to_request();
+            let resp = web_test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 200, "{route}");
+            let sessions = manager.list_sessions();
+            assert_eq!(sessions.len(), 1, "{route}: reaped while being fetched");
+            assert_eq!(sessions[0]["client_count"], 0, "{route}");
+        }
+    }
+
+    #[test]
+    fn acestream_children_inherit_restrictions_and_hide_password() {
+        let builder = child_url("secret", Some(4_102_444_800), Some("203.0.113.7"));
+        let headers = HashMap::new();
+        let manifest = "#EXTM3U\n#EXTINF:4,\nhttps://engine.example/seg.ts\n";
+        let out = rewrite_acestream_manifest(manifest, &builder, "abc123", &headers);
+        let again = rewrite_acestream_manifest(manifest, &builder, "abc123", &headers);
+        assert_eq!(out, again);
+        assert!(!out.contains("secret"));
+        assert!(!out.contains("api_password="));
+        let link = out
+            .lines()
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap();
+        assert!(link.starts_with("https://proxy.example/prefix/_token_"));
+        assert!(link.ends_with("/proxy/acestream/segment.ts"));
+        let (_, rest) = link.split_once("/_token_").unwrap();
+        let end = rest.find('/').unwrap_or(rest.len());
+        let pd = EncryptionHandler::new(b"secret")
+            .unwrap()
+            .decrypt(&rest[..end], Some("203.0.113.7"))
+            .unwrap();
+        assert_eq!(pd.destination, "https://engine.example/seg.ts");
+        assert_eq!(pd.exp, Some(4_102_444_800));
+        assert_eq!(pd.ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(
+            pd.query_params.as_ref().and_then(|q| q.get("infohash")),
+            Some(&serde_json::json!("abc123"))
+        );
+    }
+
+    #[test]
+    fn acestream_plain_children_keep_query_format() {
+        let builder = child_url("", None, None);
+        let manifest = "#EXTM3U\n#EXTINF:4,\nhttps://engine.example/seg.ts\n";
+        let out = rewrite_acestream_manifest(manifest, &builder, "abc123", &HashMap::new());
+        assert!(!out.contains("/_token_"));
+        assert!(!out.contains("api_password"));
+        assert!(out.contains(
+            "https://proxy.example/prefix/proxy/acestream/segment.ts?d=https%3A%2F%2Fengine.example%2Fseg.ts&infohash=abc123"
+        ), "unexpected plain manifest:\n{out}");
+    }
 }

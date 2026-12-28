@@ -12,7 +12,8 @@ use serde::Deserialize;
 use crate::{
     config::Config,
     error::{AppError, AppResult},
-    speedtest::providers::{all_debrid_config, real_debrid_config},
+    proxy::stream::StreamManager,
+    speedtest::providers::{all_debrid_config_with_stream_manager, real_debrid_config},
 };
 
 #[derive(Debug, Deserialize)]
@@ -22,16 +23,18 @@ pub struct SpeedTestRequest {
 }
 
 pub async fn speedtest_redirect_handler() -> HttpResponse {
+    // Relative, so that a reverse proxy's path prefix is kept.
     HttpResponse::Found()
-        .insert_header(("location", "/speedtest.html"))
+        .insert_header(("location", "speedtest.html"))
         .finish()
 }
 
 pub async fn speedtest_config_handler(
     body: web::Json<SpeedTestRequest>,
-    _config: web::Data<Arc<Config>>,
+    config: web::Data<Arc<Config>>,
+    stream_manager: web::Data<StreamManager>,
 ) -> AppResult<HttpResponse> {
-    let config = match body.provider.to_lowercase().as_str() {
+    let speedtest_config = match body.provider.to_lowercase().as_str() {
         "real_debrid" | "realdebrid" => real_debrid_config(),
         "all_debrid" | "alldebrid" => {
             let api_key = body
@@ -39,7 +42,8 @@ pub async fn speedtest_config_handler(
                 .as_deref()
                 .filter(|k| !k.is_empty())
                 .ok_or_else(|| AppError::BadRequest("api_key required for AllDebrid".into()))?;
-            all_debrid_config(api_key)
+            let timeout = std::time::Duration::from_secs(config.proxy.connect_timeout.clamp(1, 5));
+            all_debrid_config_with_stream_manager(api_key, &stream_manager, timeout)
                 .await
                 .map_err(AppError::Extractor)?
         }
@@ -48,8 +52,8 @@ pub async fn speedtest_config_handler(
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "provider": body.provider,
-        "test_duration_secs": config.test_duration_secs,
-        "test_urls": config.test_urls,
-        "user_info": config.user_info,
+        "test_duration_secs": speedtest_config.test_duration_secs,
+        "test_urls": speedtest_config.test_urls,
+        "user_info": speedtest_config.user_info,
     })))
 }

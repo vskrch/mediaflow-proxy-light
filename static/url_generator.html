@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MediaFlow URL Generator</title>
-    <link rel="icon" href="/logo.png" type="image/x-icon">
+    <link rel="icon" href="logo.png" type="image/x-icon">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
     <script src="https://cdn.tailwindcss.com"></script>
@@ -117,7 +117,7 @@
 
     <!-- Back to Home -->
     <div class="fixed top-4 left-4 z-50">
-        <a href="/" class="flex items-center gap-2 px-4 py-2 rounded-full bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm hover:bg-gray-100 dark:hover:bg-gray-700 transition-all duration-200 shadow-lg text-gray-700 dark:text-gray-200 text-sm font-medium">
+        <a href="./" class="flex items-center gap-2 px-4 py-2 rounded-full bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm hover:bg-gray-100 dark:hover:bg-gray-700 transition-all duration-200 shadow-lg text-gray-700 dark:text-gray-200 text-sm font-medium">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
             </svg>
@@ -129,7 +129,7 @@
         <!-- Header -->
         <div class="text-center mb-10 animate-fade-in">
             <div class="flex items-center justify-center gap-3 mb-3">
-                <img src="/logo.png" alt="MediaFlow" class="w-12 h-12 rounded-xl shadow-lg">
+                <img src="logo.png" alt="MediaFlow" class="w-12 h-12 rounded-xl shadow-lg">
                 <h1 class="text-4xl font-bold bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-500 bg-clip-text text-transparent">
                     URL Generator
                 </h1>
@@ -449,9 +449,10 @@
                                 <span class="text-sm text-gray-700 dark:text-gray-300">Enable Transcoding</span>
                             </div>
                             <p class="text-xs text-gray-500 dark:text-gray-400">
-                                Transcode to browser-compatible fMP4 (H.264 + AAC). Without Start Time, generates
-                                <code>/proxy/transcode/playlist.m3u8</code> (HLS). With Start Time, generates
-                                <code>/proxy/stream?...&transcode=true&start=...</code>.
+                                Needs a server built with the <code>transcode</code> feature and transcoding enabled.
+                                Without Start Time, generates <code>/proxy/transcode/playlist.m3u8</code> (HLS).
+                                With Start Time, generates <code>/proxy/transcode?...&amp;start=...</code>.
+                                Filename and response header options do not apply.
                             </p>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Start Time (seconds) <span class="text-gray-400 font-normal">(optional)</span></label>
@@ -571,6 +572,7 @@
                             <option value="Okru">Okru</option>
                             <option value="Sportsonline">Sportsonline</option>
                             <option value="Streamtape">Streamtape</option>
+                            <option value="StreamHG">StreamHG</option>
                             <option value="StreamWish">StreamWish</option>
                             <option value="Supervideo">Supervideo</option>
                             <option value="TurboVidPlay">TurboVidPlay</option>
@@ -1107,41 +1109,6 @@
                         <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">40-character hex string from magnet links (e.g., b04372b9543d763bd2dbd2a1842d9723fd080076)</p>
                     </div>
 
-                    <!-- Transcode Section -->
-                    <div class="bg-gray-50 dark:bg-gray-700/30 rounded-xl p-4 border border-gray-200 dark:border-gray-600">
-                        <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-3">Transcode <span class="text-gray-400 font-normal">(optional)</span></h4>
-                        <div class="space-y-4">
-                            <div class="flex items-center gap-3">
-                                <label class="relative inline-flex items-center cursor-pointer">
-                                    <input type="checkbox" id="acestream-transcode" class="sr-only peer">
-                                    <div class="w-11 h-6 bg-gray-300 dark:bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-teal-500"></div>
-                                </label>
-                                <span class="text-sm text-gray-700 dark:text-gray-300">Enable Transcoding</span>
-                            </div>
-                            <p class="text-xs text-gray-500 dark:text-gray-400">
-                                Transcode to browser-compatible fMP4 (H.264 + AAC) using direct stream mode
-                                (<code>transcode=true</code>). Uses GPU acceleration when available.
-                            </p>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Start Time (seconds) <span class="text-gray-400 font-normal">(optional)</span></label>
-                                <input type="number" id="acestream-start-time" placeholder="0" min="0" step="1"
-                                    class="input-field w-full sm:w-48 px-4 py-3 rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:border-teal-500 text-sm">
-                                <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">Seek to this position before starting transcoded playback (e.g., 300 for 5 minutes)</p>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Start Offset Section (Live Streams) -->
-                    <div class="bg-gray-50 dark:bg-gray-700/30 rounded-xl p-4 border border-gray-200 dark:border-gray-600">
-                        <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-3">Start Offset <span class="text-gray-400 font-normal">(Live Stream Prebuffer)</span></h4>
-                        <div>
-                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Time Offset (seconds)</label>
-                            <input type="number" id="acestream-start-offset" placeholder="-18" step="0.1"
-                                class="input-field w-full sm:w-48 px-4 py-3 rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:border-teal-500 text-sm">
-                            <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">Use negative values to start behind the live edge (e.g., -18 to start 18 seconds behind). This enables the prebuffer to work on live streams.</p>
-                        </div>
-                    </div>
-
                     <!-- Info Box -->
                     <div class="bg-teal-50 dark:bg-teal-900/20 rounded-xl p-4 border border-teal-200 dark:border-teal-800">
                         <div class="flex items-start gap-3">
@@ -1150,7 +1117,7 @@
                             </svg>
                             <div class="text-sm text-teal-800 dark:text-teal-200">
                                 <p class="font-semibold mb-1">Requirements</p>
-                                <p>Acestream proxy requires a running Acestream engine accessible from the MediaFlow server. Make sure <code class="bg-teal-100 dark:bg-teal-800 px-1 rounded">ENABLE_ACESTREAM=true</code> is set in your MediaFlow configuration.</p>
+                                <p>Acestream proxy requires a running Acestream engine accessible from the MediaFlow server. Set <code class="bg-teal-100 dark:bg-teal-800 px-1 rounded">APP__ACESTREAM__HOST</code> and <code class="bg-teal-100 dark:bg-teal-800 px-1 rounded">APP__ACESTREAM__PORT</code> if it is not on localhost:6878.</p>
                             </div>
                         </div>
                     </div>
@@ -1274,31 +1241,6 @@
                         <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">Override the filename for media players that use filename for metadata</p>
                     </div>
 
-                    <!-- Transcode Section -->
-                    <div class="bg-gray-50 dark:bg-gray-700/30 rounded-xl p-4 border border-gray-200 dark:border-gray-600">
-                        <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-3">Transcode <span class="text-gray-400 font-normal">(optional)</span></h4>
-                        <div class="space-y-4">
-                            <div class="flex items-center gap-3">
-                                <label class="relative inline-flex items-center cursor-pointer">
-                                    <input type="checkbox" id="telegram-transcode" class="sr-only peer">
-                                    <div class="w-11 h-6 bg-gray-300 dark:bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-500"></div>
-                                </label>
-                                <span class="text-sm text-gray-700 dark:text-gray-300">Enable Transcoding</span>
-                            </div>
-                            <p class="text-xs text-gray-500 dark:text-gray-400">
-                                Transcode to browser-compatible fMP4 (H.264 + AAC). Without Start Time, generates
-                                <code>/proxy/telegram/transcode/playlist.m3u8</code> (HLS). With Start Time, generates
-                                <code>/proxy/telegram/stream?...&transcode=true&start=...</code>.
-                            </p>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">Start Time (seconds) <span class="text-gray-400 font-normal">(optional)</span></label>
-                                <input type="number" id="telegram-start-time" placeholder="0" min="0" step="1"
-                                    class="input-field w-full sm:w-48 px-4 py-3 rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:border-sky-500 text-sm">
-                                <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">Seek to this position before starting transcoded playback (e.g., 300 for 5 minutes)</p>
-                            </div>
-                        </div>
-                    </div>
-
                     <!-- URL Format Examples -->
                     <div class="bg-sky-50 dark:bg-sky-900/20 rounded-xl p-4 border border-sky-200 dark:border-sky-800">
                         <h4 class="text-sm font-semibold text-sky-800 dark:text-sky-200 mb-2">📋 Input Format Examples</h4>
@@ -1316,7 +1258,7 @@
                             <span class="text-amber-500 mt-0.5">⚠️</span>
                             <div class="text-sm text-amber-800 dark:text-amber-200">
                                 <p class="font-semibold mb-1">Requirements</p>
-                                <p>Telegram proxy requires configuration on the server side. Make sure <code class="bg-amber-100 dark:bg-amber-800 px-1 rounded">ENABLE_TELEGRAM=true</code> is set along with your API credentials and session string.</p>
+                                <p>Telegram proxy requires configuration on the server side. Set <code class="bg-amber-100 dark:bg-amber-800 px-1 rounded">APP__TELEGRAM__API_ID</code>, <code class="bg-amber-100 dark:bg-amber-800 px-1 rounded">APP__TELEGRAM__API_HASH</code> and <code class="bg-amber-100 dark:bg-amber-800 px-1 rounded">APP__TELEGRAM__SESSION_STRING</code>.</p>
                             </div>
                         </div>
                     </div>
@@ -1338,19 +1280,6 @@
                     <div class="flex flex-wrap gap-2 mt-3">
                         <button onclick="copyUrl('telegram-generated-url', event)" class="copy-btn px-6 py-2.5 rounded-xl text-white font-semibold text-sm">
                             📋 Copy to Clipboard
-                        </button>
-                        <button id="telegram-hls-preview-btn" onclick="openHlsPreview('telegram')" class="hidden px-6 py-2.5 rounded-xl bg-gradient-to-r from-green-500 to-emerald-600 text-white font-semibold text-sm hover:from-green-600 hover:to-emerald-700 transition-all">
-                            ▶ Preview (HLS)
-                        </button>
-                    </div>
-
-                    <!-- HLS Preview Player -->
-                    <div id="telegram-hls-player" class="mt-4 hidden">
-                        <div class="bg-black rounded-xl overflow-hidden shadow-xl">
-                            <video id="telegram-video" controls class="w-full max-h-[80vh] object-contain bg-black"></video>
-                        </div>
-                        <button onclick="closeHlsPreview('telegram')" class="mt-2 px-4 py-2 rounded-lg bg-gray-600 text-white text-sm hover:bg-gray-700 transition-all">
-                            Close Preview
                         </button>
                     </div>
 
@@ -2204,9 +2133,18 @@
             return headers;
         }
 
+        // Directory of this page, so a reverse-proxy path prefix is kept.
+        function serverBaseUrl() {
+            return new URL('.', window.location.href).href.replace(/\/$/, '');
+        }
+
+        function escapeHtml(value) {
+            return String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
         // Generate Proxy URL
         function generateProxyUrl() {
-            const baseUrl = window.location.origin;
+            const baseUrl = serverBaseUrl();
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
             
             const hlsForm = document.getElementById('form-hls');
@@ -2314,21 +2252,15 @@
                 const streamStartTime = document.getElementById('stream-start-time').value.trim();
                 const hasStreamStart = streamStartTime !== '' && parseFloat(streamStartTime) > 0;
                 
-                if (isTranscode && !hasStreamStart) {
-                    // Preferred transcode mode: HLS playlist URL for smooth playback/seeking.
-                    url = `${baseUrl}/proxy/transcode/playlist.m3u8`;
+                if (isTranscode) {
+                    // The transcode routes read d, start and h_* only.
                     params.append('d', destination);
-                } else if (isTranscode) {
-                    // Legacy/direct transcode mode for explicit start offset support.
-                    const filename = document.getElementById('stream-filename').value.trim();
-                    if (filename) {
-                        url = `${baseUrl}/proxy/stream/${encodeURIComponent(filename)}`;
+                    if (hasStreamStart) {
+                        url = `${baseUrl}/proxy/transcode`;
+                        params.append('start', streamStartTime);
                     } else {
-                        url = `${baseUrl}/proxy/stream`;
+                        url = `${baseUrl}/proxy/transcode/playlist.m3u8`;
                     }
-                    params.append('d', destination);
-                    params.append('transcode', 'true');
-                    params.append('start', streamStartTime);
                 } else {
                     const filename = document.getElementById('stream-filename').value.trim();
                     if (filename) {
@@ -2340,13 +2272,13 @@
                 }
                 
                 // Add stream response headers (r_ prefix)
-                const responseHeaders = getStreamResponseHeaders();
+                const responseHeaders = isTranscode ? {} : getStreamResponseHeaders();
                 for (const [name, value] of Object.entries(responseHeaders)) {
                     params.append(`r_${name}`, value);
                 }
                 
                 // Add remove headers (x_headers)
-                const removeHeaders = document.getElementById('stream-remove-headers').value.trim();
+                const removeHeaders = isTranscode ? '' : document.getElementById('stream-remove-headers').value.trim();
                 if (removeHeaders) {
                     params.append('x_headers', removeHeaders);
                 }
@@ -2372,7 +2304,7 @@
             const previewBtn = document.getElementById('proxy-hls-preview-btn');
             if (previewBtn) {
                 const generatedPath = new URL(finalUrl).pathname;
-                const isHlsPlaylist = generatedPath === '/proxy/transcode/playlist.m3u8';
+                const isHlsPlaylist = generatedPath.endsWith('/proxy/transcode/playlist.m3u8');
                 if (isHlsPlaylist) {
                     previewBtn.classList.remove('hidden');
                     previewBtn.dataset.hlsUrl = finalUrl;
@@ -2406,7 +2338,7 @@
 
         // Generate Extractor URL
         function generateExtractorUrl() {
-            const baseUrl = window.location.origin;
+            const baseUrl = serverBaseUrl();
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
             
             const host = document.getElementById('extractor-host').value;
@@ -2576,7 +2508,7 @@
             }
             
             try {
-                const response = await fetch('/generate_url', {
+                const response = await fetch(`${serverBaseUrl()}/generate_url`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'
@@ -2586,7 +2518,7 @@
                 
                 if (!response.ok) {
                     const error = await response.json();
-                    throw new Error(error.detail || 'Failed to generate URL');
+                    throw new Error(error.detail || error.error || 'Failed to generate URL');
                 }
                 
                 const data = await response.json();
@@ -2757,7 +2689,7 @@
             const mediaflowUsername = base64UrlEncode(combinedString);
 
             // Server URL is the current MediaFlow instance
-            const serverUrl = window.location.origin;
+            const serverUrl = serverBaseUrl();
 
             // Update the output fields
             document.getElementById('xc-server-url').textContent = serverUrl;
@@ -2826,7 +2758,7 @@
 
         // Generate Acestream URL
         function generateAcestreamUrl() {
-            const baseUrl = window.location.origin;
+            const baseUrl = serverBaseUrl();
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
             
             // Determine output type (TS or HLS)
@@ -2862,23 +2794,8 @@
             const params = new URLSearchParams();
             params.append(idParam, idValue);
             
-            // Transcode parameters
-            if (document.getElementById('acestream-transcode').checked) {
-                params.append('transcode', 'true');
-                const startTime = document.getElementById('acestream-start-time').value.trim();
-                if (startTime && parseFloat(startTime) > 0) {
-                    params.append('start', startTime);
-                }
-            }
-            
             if (apiPassword) {
                 params.append('api_password', apiPassword);
-            }
-            
-            // Start offset (for live streams) - only for HLS output
-            if (!isTs) {
-                const startOffset = document.getElementById('acestream-start-offset').value.trim();
-                if (startOffset) params.append('start_offset', startOffset);
             }
             
             const finalUrl = `${baseUrl}${endpoint}?${params.toString()}`;
@@ -2951,7 +2868,7 @@
 
         function getSessionApiUrl(endpoint) {
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
-            let url = `/proxy/telegram/session/${endpoint}`;
+            let url = `${serverBaseUrl()}/proxy/telegram/session/${endpoint}`;
             if (apiPassword) {
                 url += `?api_password=${encodeURIComponent(apiPassword)}`;
             }
@@ -3008,7 +2925,7 @@
                 const data = await response.json();
 
                 if (!response.ok) {
-                    throw new Error(data.detail || 'Failed to start session generation');
+                    throw new Error(data.detail || data.error || 'Failed to start session generation');
                 }
 
                 if (data.step === 'complete') {
@@ -3050,7 +2967,7 @@
                 const data = await response.json();
 
                 if (!response.ok) {
-                    throw new Error(data.detail || 'Verification failed');
+                    throw new Error(data.detail || data.error || 'Verification failed');
                 }
 
                 if (data.step === 'complete') {
@@ -3100,7 +3017,7 @@
                 const data = await response.json();
 
                 if (!response.ok) {
-                    throw new Error(data.detail || '2FA verification failed');
+                    throw new Error(data.detail || data.error || '2FA verification failed');
                 }
 
                 if (data.step === 'complete') {
@@ -3155,7 +3072,7 @@
             if (currentSessionId) {
                 try {
                     const apiPassword = document.getElementById('globalApiPassword').value.trim();
-                    let url = `/proxy/telegram/session/cancel?session_id=${currentSessionId}`;
+                    let url = `${serverBaseUrl()}/proxy/telegram/session/cancel?session_id=${encodeURIComponent(currentSessionId)}`;
                     if (apiPassword) {
                         url += `&api_password=${encodeURIComponent(apiPassword)}`;
                     }
@@ -3265,7 +3182,7 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
         }
 
         function generateTelegramUrl() {
-            const baseUrl = window.location.origin;
+            const baseUrl = serverBaseUrl();
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
             const filename = document.getElementById('telegram-filename').value.trim();
             
@@ -3322,45 +3239,19 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
                 params.append('filename', filename);
             }
             
-            const isTranscode = document.getElementById('telegram-transcode').checked;
-            const telegramStartTime = document.getElementById('telegram-start-time').value.trim();
-            const hasTelegramStart = telegramStartTime !== '' && parseFloat(telegramStartTime) > 0;
-            
             if (apiPassword) {
                 params.append('api_password', apiPassword);
             }
             
-            let finalUrl;
-            if (isTranscode && !hasTelegramStart) {
-                // Preferred transcode mode: HLS playlist URL for smooth playback/seeking.
-                finalUrl = `${baseUrl}/proxy/telegram/transcode/playlist.m3u8?${params.toString()}`;
-            } else {
-                if (isTranscode) {
-                    params.append('transcode', 'true');
-                    params.append('start', telegramStartTime);
-                }
-                finalUrl = `${baseUrl}/proxy/telegram/stream?${params.toString()}`;
-            }
+            const finalUrl = `${baseUrl}/proxy/telegram/stream?${params.toString()}`;
             
             document.getElementById('telegram-generated-url').textContent = finalUrl;
             document.getElementById('telegram-output').classList.remove('hidden');
-
-            // Show/hide HLS preview button
-            const tgPreviewBtn = document.getElementById('telegram-hls-preview-btn');
-            if (tgPreviewBtn) {
-                if (isTranscode && !hasTelegramStart) {
-                    tgPreviewBtn.classList.remove('hidden');
-                    tgPreviewBtn.dataset.hlsUrl = finalUrl;
-                } else {
-                    tgPreviewBtn.classList.add('hidden');
-                    closeHlsPreview('telegram');
-                }
-            }
         }
 
         // Check Telegram Status
         async function checkTelegramStatus() {
-            const baseUrl = window.location.origin;
+            const baseUrl = serverBaseUrl();
             const apiPassword = document.getElementById('globalApiPassword').value.trim();
             const resultDiv = document.getElementById('telegram-status-result');
             
@@ -3383,7 +3274,7 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
                                 <span>✅</span>
                                 <span>${data.status === 'connected' ? 'Connected' : 'Ready'}</span>
                             </div>
-                            <p class="text-xs text-green-600 dark:text-green-400 mt-1">${data.message || 'Telegram proxy is ready to use'}</p>
+                            <p class="text-xs text-green-600 dark:text-green-400 mt-1">${escapeHtml(data.message || 'Telegram proxy is ready to use')}</p>
                         </div>
                     `;
                 } else {
@@ -3393,7 +3284,7 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
                                 <span>❌</span>
                                 <span>${data.status === 'disabled' ? 'Disabled' : 'Not Connected'}</span>
                             </div>
-                            <p class="text-xs text-red-600 dark:text-red-400 mt-1">${data.message || 'Telegram proxy is not configured or disabled'}</p>
+                            <p class="text-xs text-red-600 dark:text-red-400 mt-1">${escapeHtml(data.message || data.error || 'Telegram proxy is not configured or disabled')}</p>
                         </div>
                     `;
                 }
@@ -3404,7 +3295,7 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
                             <span>❌</span>
                             <span>Connection Failed</span>
                         </div>
-                        <p class="text-xs text-red-600 dark:text-red-400 mt-1">${error.message}</p>
+                        <p class="text-xs text-red-600 dark:text-red-400 mt-1">${escapeHtml(error.message)}</p>
                     </div>
                 `;
             }
@@ -3433,7 +3324,7 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
         }
 
         function generateEpgUrl() {
-            const proxyUrl = (document.getElementById('epg-proxy-url').value || window.location.origin).replace(/\/$/, '');
+            const proxyUrl = (document.getElementById('epg-proxy-url').value || serverBaseUrl()).replace(/\/$/, '');
             const sourceUrl = document.getElementById('epg-source-url').value.trim();
             const cacheTtl  = document.getElementById('epg-cache-ttl').value;
             const useBase64 = document.getElementById('epg-base64').checked;
@@ -3484,8 +3375,8 @@ APP__TELEGRAM__SESSION_STRING=${sessionString}`;
 
         // Check for hash on page load to switch to correct tab
         document.addEventListener('DOMContentLoaded', () => {
-            document.getElementById('encoded-proxy-url').value = window.location.origin;
-            document.getElementById('epg-proxy-url').value = window.location.origin;
+            document.getElementById('encoded-proxy-url').value = serverBaseUrl();
+            document.getElementById('epg-proxy-url').value = serverBaseUrl();
 
             // Check if URL has hash
             if (window.location.hash === '#xc') {

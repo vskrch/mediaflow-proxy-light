@@ -74,7 +74,8 @@ fn replace_strings(source: &str) -> String {
         return index_re
             .replace_all(source, |c: &regex::Captures| {
                 let idx: usize = c[1].parse().unwrap_or(0);
-                strings.get(idx).copied().unwrap_or("").to_string()
+                let value = strings.get(idx).copied().unwrap_or("");
+                format!("\"{value}\"")
             })
             .into_owned();
     }
@@ -87,7 +88,7 @@ fn unbase(s: &str, base: u32) -> u64 {
     let mut result: u64 = 0;
     for byte in s.bytes() {
         let digit = CHARS.iter().position(|&c| c == byte).unwrap_or(0) as u64;
-        result = result * (base as u64) + digit;
+        result = result.saturating_mul(u64::from(base)).saturating_add(digit);
     }
     result
 }
@@ -111,5 +112,20 @@ mod tests {
         assert_eq!(unbase("10", 10), 10);
         assert_eq!(unbase("a", 16), 10);
         assert_eq!(unbase("z", 36), 35);
+    }
+
+    #[test]
+    fn e2_unbase_saturates_on_hostile_words() {
+        assert_eq!(unbase(&"Z".repeat(64), 62), u64::MAX);
+    }
+
+    #[test]
+    fn e9_packed_string_lookup_keeps_quotes() {
+        let source = "var _0=[\"https://cdn.example/x.m3u8\",\"file\"];var x={file:_0[0]};";
+        let result = replace_strings(source);
+        assert!(
+            result.contains("file:\"https://cdn.example/x.m3u8\""),
+            "string lookup must be quoted: {result}"
+        );
     }
 }

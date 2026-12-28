@@ -1,6 +1,6 @@
 # Usage: Overview & Endpoints
 
-The proxy listens on port `8888` by default. All endpoints accept an `api_password` query parameter when `APP__AUTH__API_PASSWORD` is set.
+The proxy listens on port `8888` by default. Send the password as the `api_password` query parameter. `/health`, `/generate_url`, `/generate_urls` and the web UI pages do not need it. Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead.
 
 ## Stream proxy
 
@@ -27,7 +27,7 @@ The proxy listens on port `8888` by default. All endpoints accept an `api_passwo
 | `GET/HEAD` | `/proxy/mpd/manifest.m3u8` | DASH → HLS master manifest |
 | `GET/HEAD` | `/proxy/mpd/playlist.m3u8` | DASH → HLS media playlist (per profile) |
 | `GET/HEAD` | `/proxy/mpd/segment.mp4` | DASH segment (fMP4) |
-| `GET/HEAD` | `/proxy/mpd/segment.ts` | DASH segment (MPEG-TS remux) |
+| `GET/HEAD` | `/proxy/mpd/segment.ts` | Same fMP4 segment (MPEG-TS remux is not supported) |
 | `GET/HEAD` | `/proxy/mpd/init.mp4` | DASH init segment |
 
 ## EPG proxy
@@ -40,13 +40,15 @@ See [EPG proxy](epg-proxy.md) for full details.
 
 ## Transcoding
 
+Needs a build with `--features transcode`, FFmpeg and ffprobe.
+
 | Method | Path | Description |
 |---|---|---|
-| `GET/HEAD` | `/proxy/transcode/playlist.m3u8` | HLS VOD playlist for generic stream transcode |
-| `GET/HEAD` | `/proxy/transcode/init.mp4` | fMP4 init segment for generic transcode |
-| `GET/HEAD` | `/proxy/transcode/segment.m4s` | fMP4 media segment for generic transcode |
+| `GET/HEAD` | `/proxy/transcode?d=<url>` | Transcode to fMP4 (`ts=1` for MPEG-TS), `start=<seconds>` seeks |
+| `GET/HEAD` | `/proxy/transcode/playlist.m3u8?d=<url>` | HLS VOD playlist of 6 second segments |
+| `GET/HEAD` | `/proxy/transcode/segment.ts` | One MPEG-TS segment (linked from the playlist) |
 
-Add `&transcode=true` to any `/proxy/stream` request to trigger transcoding. Optional `&start=<seconds>` for seeking.
+Only `http` and `https` inputs are accepted. A source with unknown duration (live) gets `422` from the playlist; use `/proxy/transcode` for it.
 
 ## Video extractor
 
@@ -97,14 +99,6 @@ See [Xtream Codes proxy](xtream.md).
 
 See [Telegram setup & usage](telegram.md) for full details and examples.
 
-Transcoded variants:
-
-| Path | Description |
-|---|---|
-| `/proxy/telegram/transcode/playlist.m3u8` | HLS VOD playlist for Telegram transcode |
-| `/proxy/telegram/transcode/init.mp4` | fMP4 init segment |
-| `/proxy/telegram/transcode/segment.m4s` | fMP4 media segment |
-
 ## Forward proxy
 
 | Method | Path | Description |
@@ -123,13 +117,28 @@ See [Forward proxy](forward.md) for full details.
 |---|---|---|
 | `GET` | `/proxy/ip` | Public IP of the proxy server |
 | `POST` | `/generate_url` | Generate signed/encrypted proxy URL |
-| `POST` | `/base64/encode` | Base64-encode a URL |
-| `POST` | `/base64/decode` | Decode a base64 URL |
-| `GET` | `/base64/check` | Check if a string is base64-encoded |
-| `GET` | `/health` | Health check (`{"status":"ok"}`) |
-| `GET` | `/metrics` | Prometheus-style request metrics |
-| `GET` | `/playlist/builder` | M3U playlist builder UI |
-| `GET` | `/speedtest` | Speed test UI |
+| `POST` | `/base64/encode?url=<url>` | Base64-encode a URL |
+| `POST` | `/base64/decode?encoded_url=<value>` | Decode a base64 URL |
+| `GET` | `/base64/check?url=<value>` | Check if a string is base64-encoded |
+| `GET` | `/health` | Health check (returns `OK`) |
+| `GET` | `/metrics` | Request metrics (JSON) |
+| `GET` | `/speedtest` | Redirects to the speed test page |
+
+## Playlist builder
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/playlist/builder?url=<m3u_url>` | Return one playlist with its stream URLs routed through the proxy |
+| `GET` | `/playlist/playlist?d=<definitions>` | Merge up to 32 playlists |
+
+`<definitions>` is a list separated by `;`. Each entry is `[sort:][no_proxy:]<url>`: `sort:` sorts that list's channels, `no_proxy:` leaves its stream URLs unchanged.
+
+The server decodes `d` once, splits it on `;`, then decodes each URL. So percent-encode each URL, join the entries, and percent-encode the whole value again. The form at `/playlist_builder.html` does this.
+
+```bash
+# Two lists, the second sorted: http://a.example/1.m3u and http://b.example/2.m3u
+curl "http://localhost:8888/playlist/playlist?d=http%253A%252F%252Fa.example%252F1.m3u%3Bsort%3Ahttp%253A%252F%252Fb.example%252F2.m3u&api_password=secret"
+```
 
 ## Quick examples
 

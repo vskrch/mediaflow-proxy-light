@@ -27,6 +27,14 @@ Telegram streaming requires valid API credentials and a serialized MTProto sessi
 
 Acestream requires a local Acestream engine instance running at the configured host/port. The proxy does not include or bundle the Acestream engine.
 
+## Cloudflare WARP
+
+With WARP enabled, Acestream engine P2P traffic and a local Acestream engine or
+Byparr on localhost are not reachable, ffmpeg URL input is refused (ffmpeg
+cannot use SOCKS), and the SSRF check still resolves names with the system DNS.
+The WARP exit IP is shared by many users, can change on reconnect, and some
+sites block WARP addresses. See [Cloudflare WARP](../configuration/warp.md).
+
 ## Windows
 
 The binary is available for Windows but has not been extensively tested on that platform. Docker is the recommended deployment method on Windows.
@@ -54,7 +62,6 @@ Features are split into two groups: those included in every release binary and o
 
 | Feature | Flag | How to enable | Notes |
 |---|---|---|---|
-| Redis cache | `redis` | `--features redis` | Distributed cache; in-process `moka` cache used by default |
 | Transcoding | `transcode` | `--features transcode` | On-the-fly FFmpeg transcoding; requires FFmpeg in PATH |
 | Native TLS | `tls-native` | `--no-default-features --features tls-native,...` | OS TLS stack instead of rustls; avoids JA3 fingerprint issues on some CDNs. Incompatible with `extractors` on Linux |
 | iOS FFI bridge | `ffi` | `--features ffi` | C bridge for the iOS xcframework build only |
@@ -62,11 +69,14 @@ Features are split into two groups: those included in every release binary and o
 ### Build examples
 
 ```bash
-# Redis + transcoding
-cargo build --release --features "redis,transcode"
-
-# All default features plus Redis
-cargo build --release --features "redis"
+cargo build --release --features transcode
 ```
 
-Pre-built release binaries include all default features. `redis` and `transcode` are opt-in because they require external dependencies (a Redis server and FFmpeg, respectively).
+Pre-built release binaries include all default features. `transcode` is opt-in because it needs FFmpeg.
+
+## Not supported
+
+- Redis: the `redis` feature flag exists but there is no Redis cache backend.
+- DASH pre-buffering.
+- MPEG-TS remux of DASH segments (`remux_to_ts`).
+- `stream_transformer`: accepted but not applied.

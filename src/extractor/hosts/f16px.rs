@@ -12,7 +12,8 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -26,7 +27,14 @@ pub struct F16PxExtractor(pub BaseExtractor);
 
 impl F16PxExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -55,16 +63,43 @@ fn join_key_parts(parts: &[&str]) -> Result<Vec<u8>, ExtractorError> {
     Ok(key)
 }
 
+fn quality_score(source: &serde_json::Value) -> i64 {
+    let Some(label) = source.get("label") else {
+        return 0;
+    };
+    if let Some(n) = label.as_i64() {
+        return n;
+    }
+    if let Some(f) = label.as_f64() {
+        return f as i64;
+    }
+    if let Some(text) = label.as_str() {
+        let text = text.trim();
+        let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            // `4K` / `8K` outrank the pixel heights.
+            return match text.chars().nth(digits.len()) {
+                Some('k' | 'K') => n.saturating_mul(1000),
+                _ => n,
+            };
+        }
+    }
+    0
+}
+
 fn pick_best(sources: &[serde_json::Value]) -> Option<String> {
-    sources
-        .iter()
-        .max_by_key(|s| {
-            s.get("label")
-                .and_then(|l| l.as_str())
-                .and_then(|l| l.parse::<i64>().ok())
-                .unwrap_or(0)
-        })
-        .and_then(|s| s.get("url"))
+    let mut best: Option<(i64, &serde_json::Value)> = None;
+    for source in sources {
+        let score = quality_score(source);
+        let replace = match best {
+            None => true,
+            Some((best_score, _)) => score > best_score,
+        };
+        if replace {
+            best = Some((score, source));
+        }
+    }
+    best.and_then(|(_, s)| s.get("url"))
         .and_then(|u| u.as_str())
         .map(|s| s.to_string())
 }
@@ -127,8 +162,17 @@ fn aes_gcm_decrypt(key: &[u8], iv: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn decrypt_playback(pb: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    // Primary: iv + key_parts + payload
+fn sources_from_plain(plain: &[u8]) -> Option<Vec<serde_json::Value>> {
+    let json = serde_json::from_slice::<serde_json::Value>(plain).ok()?;
+    let sources = json.get("sources").and_then(|s| s.as_array())?;
+    if sources.is_empty() {
+        None
+    } else {
+        Some(sources.clone())
+    }
+}
+
+fn decrypt_primary(pb: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let iv = pb.get("iv").and_then(|v| v.as_str())?;
     let key_parts: Vec<&str> = pb
         .get("key_parts")
@@ -141,15 +185,15 @@ fn decrypt_playback(pb: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let iv_bytes = b64url_decode(iv).ok()?;
     let key_bytes = join_key_parts(&key_parts).ok()?;
     let payload_bytes = b64url_decode(payload_b64).ok()?;
+    let plain = aes_gcm_decrypt(&key_bytes, &iv_bytes, &payload_bytes)?;
+    sources_from_plain(&plain)
+}
 
-    if let Some(plain) = aes_gcm_decrypt(&key_bytes, &iv_bytes, &payload_bytes) {
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&plain) {
-            if let Some(sources) = json.get("sources").and_then(|s| s.as_array()) {
-                if !sources.is_empty() {
-                    return Some(sources.clone());
-                }
-            }
-        }
+fn decrypt_playback(pb: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    // Primary: iv + key_parts + payload.  Any failure here must fall through
+    // to the payload2/decrypt_keys fallback rather than aborting early.
+    if let Some(sources) = decrypt_primary(pb) {
+        return Some(sources);
     }
 
     // Fallback: payload2 + decrypt_keys
@@ -164,12 +208,8 @@ fn decrypt_playback(pb: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
         if let Some(key_str) = key_b64.as_str() {
             if let Ok(key2) = b64url_decode(key_str) {
                 if let Some(plain) = aes_gcm_decrypt(&key2, &iv2_bytes, &payload2_bytes) {
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&plain) {
-                        if let Some(sources) = json.get("sources").and_then(|s| s.as_array()) {
-                            if !sources.is_empty() {
-                                return Some(sources.clone());
-                            }
-                        }
+                    if let Some(sources) = sources_from_plain(&plain) {
+                        return Some(sources);
                     }
                 }
             }
@@ -194,8 +234,13 @@ impl Extractor for F16PxExtractor {
         url: &str,
         _extra: &ExtraParams,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let scheme_host: String = url.split('/').take(3).collect::<Vec<_>>().join("/");
-        let host = url.split('/').nth(2).unwrap_or("");
+        let parsed = url::Url::parse(url)
+            .map_err(|e| ExtractorError::extract(format!("F16Px: invalid URL: {e}")))?;
+        let mut origin = parsed.clone();
+        origin.set_path("");
+        origin.set_query(None);
+        origin.set_fragment(None);
+        let scheme_host = origin.as_str().trim_end_matches('/').to_string();
 
         let media_id = embed_id_re()
             .captures(url)
@@ -203,14 +248,18 @@ impl Extractor for F16PxExtractor {
             .map(|m| m.as_str())
             .ok_or_else(|| ExtractorError::extract("F16Px: invalid embed URL"))?;
 
-        let api_url = format!("https://{host}/api/videos/{media_id}/embed/playback");
+        let mut api = parsed.clone();
+        api.set_path(&format!("/api/videos/{media_id}/embed/playback"));
+        api.set_query(None);
+        api.set_fragment(None);
+        let api_url = api.to_string();
 
         let mut extra_headers = HashMap::new();
         extra_headers.insert("referer".to_string(), format!("{scheme_host}/e/{media_id}"));
         extra_headers.insert("origin".to_string(), scheme_host.clone());
         extra_headers.insert("content-type".to_string(), "application/json".to_string());
 
-        let (json_str, _) = self
+        let (json_str, api_final_url) = self
             .0
             .post_json_text(&api_url, make_fingerprint(), Some(extra_headers.clone()))
             .await?;
@@ -224,8 +273,8 @@ impl Extractor for F16PxExtractor {
                 let best = pick_best(sources)
                     .ok_or_else(|| ExtractorError::extract("F16Px: empty source URL"))?;
                 return Ok(ExtractorResult {
-                    destination_url: best,
-                    request_headers: extra_headers,
+                    destination_url: resolve_against(&api_final_url, &best),
+                    request_headers: self.0.merged_headers(Some(&extra_headers)),
                     mediaflow_endpoint: "hls_manifest_proxy",
                 });
             }
@@ -253,9 +302,61 @@ impl Extractor for F16PxExtractor {
         );
 
         Ok(ExtractorResult {
-            destination_url: best,
-            request_headers: out_headers,
+            destination_url: resolve_against(&api_final_url, &best),
+            request_headers: self.0.merged_headers(Some(&out_headers)),
             mediaflow_endpoint: "hls_manifest_proxy",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e9_f16px_pick_best_parses_leading_digits_and_numbers() {
+        let sources = vec![
+            serde_json::json!({"label": "720p", "url": "https://cdn/720.m3u8"}),
+            serde_json::json!({"label": "1080p", "url": "https://cdn/1080.m3u8"}),
+        ];
+        assert_eq!(
+            pick_best(&sources).as_deref(),
+            Some("https://cdn/1080.m3u8")
+        );
+
+        let numeric = vec![
+            serde_json::json!({"label": 480, "url": "https://cdn/480.m3u8"}),
+            serde_json::json!({"label": 720, "url": "https://cdn/720.m3u8"}),
+        ];
+        assert_eq!(pick_best(&numeric).as_deref(), Some("https://cdn/720.m3u8"));
+
+        let k = vec![
+            serde_json::json!({"label": "4K", "url": "https://cdn/4k.m3u8"}),
+            serde_json::json!({"label": "1080p", "url": "https://cdn/1080.m3u8"}),
+        ];
+        assert_eq!(pick_best(&k).as_deref(), Some("https://cdn/4k.m3u8"));
+    }
+
+    #[test]
+    fn e9_f16px_falls_back_to_payload2_when_primary_missing() {
+        use aes_gcm::{aead::Aead, Aes128Gcm, KeyInit, Nonce};
+        let key = [9u8; 16];
+        let iv = [3u8; 12];
+        let cipher = Aes128Gcm::new_from_slice(&key).unwrap();
+        let plain = br#"{"sources":[{"label":"1080p","url":"https://cdn/fallback.m3u8"}]}"#;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+            .unwrap();
+        let pb = serde_json::json!({
+            "iv2": b64url_encode(&iv),
+            "payload2": b64url_encode(&ct),
+            "decrypt_keys": {"k1": b64url_encode(&key)},
+        });
+        assert!(pb.get("iv").is_none());
+        let sources = decrypt_playback(&pb).expect("fallback must run");
+        assert_eq!(
+            sources[0]["url"].as_str(),
+            Some("https://cdn/fallback.m3u8")
+        );
     }
 }

@@ -80,13 +80,13 @@ Configure a static value with `APP__FORWARD__PUBLIC_IP` to skip auto-detection e
 
 | Control | Default | Description |
 |---|---|---|
-| SSRF guard | Always on | Requests to loopback (`127.x`, `::1`) and RFC-1918 private addresses are blocked with `403`. |
+| SSRF guard | Always on | Requests to loopback (`127.x`, `::1`) and RFC-1918 private addresses are blocked with `403`, unless the host is listed in `allowed_hosts`. |
 | Allowlist | Empty (allow all) | Set `[forward] allowed_hosts` to restrict forwarding to specific hostnames. |
 | Denylist | Empty | Set `[forward] denied_hosts` to block additional hostnames. |
-| Request body limit | 50 MB | `[forward] max_request_body_bytes`. Returns `400` if exceeded. |
+| Request body limit | 50 MB | `[forward] max_request_body_bytes`. Returns `413` if exceeded. |
 | Response body limit | 10 MB | `[forward] max_response_body_bytes`. Returns `502` if exceeded. |
 | Response timeout | 30 s | `[forward] response_body_timeout_secs`. |
-| Auth required | Always | `api_password` or a valid encrypted token is mandatory. |
+| Auth | On | `api_password` or an encrypted token, unless the password is set to an empty value. |
 
 ### IP-disclosure header stripping
 
@@ -180,8 +180,8 @@ public_ip = ""
 
 | Variable | Description |
 |---|---|
-| `APP__FORWARD__ALLOWED_HOSTS` | Space- or comma-separated allowlist |
-| `APP__FORWARD__DENIED_HOSTS` | Space- or comma-separated denylist |
+| `APP__FORWARD__ALLOWED_HOSTS` | Comma-separated list or JSON array |
+| `APP__FORWARD__DENIED_HOSTS` | Comma-separated list or JSON array |
 | `APP__FORWARD__MAX_REQUEST_BODY_BYTES` | Integer bytes |
 | `APP__FORWARD__MAX_RESPONSE_BODY_BYTES` | Integer bytes |
 | `APP__FORWARD__RESPONSE_BODY_TIMEOUT_SECS` | Integer seconds |

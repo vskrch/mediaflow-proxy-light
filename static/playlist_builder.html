@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MFP Playlist Builder</title>
-    <link rel="icon" href="/logo.png" type="image/x-icon">
+    <link rel="icon" href="logo.png" type="image/x-icon">
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
         tailwind.config = {
@@ -103,7 +103,7 @@
 
     <!-- Back to Home -->
     <div class="fixed top-4 left-4 z-50">
-        <a href="/" class="flex items-center gap-2 px-4 py-2 rounded-full bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm hover:bg-gray-100 dark:hover:bg-gray-700 transition-all duration-200 shadow-lg text-gray-700 dark:text-gray-200 text-sm font-medium">
+        <a href="./" class="flex items-center gap-2 px-4 py-2 rounded-full bg-white/80 dark:bg-gray-800/80 backdrop-blur-sm hover:bg-gray-100 dark:hover:bg-gray-700 transition-all duration-200 shadow-lg text-gray-700 dark:text-gray-200 text-sm font-medium">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
             </svg>
@@ -115,7 +115,7 @@
         <!-- Header -->
         <div class="text-center mb-10 animate-fade-in">
             <div class="flex items-center justify-center gap-3 mb-3">
-                <img src="/logo.png" alt="MediaFlow" class="w-12 h-12 rounded-xl shadow-lg">
+                <img src="logo.png" alt="MediaFlow" class="w-12 h-12 rounded-xl shadow-lg">
                 <h1 class="text-4xl font-bold bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-500 bg-clip-text text-transparent">
                     Playlist Builder
                 </h1>
@@ -244,13 +244,27 @@
 
         // Initialize
         document.addEventListener('DOMContentLoaded', function() {
-            document.getElementById('server-address').value = window.location.origin;
+            // Directory of this page, so a reverse-proxy path prefix is kept.
+            document.getElementById('server-address').value = new URL('.', window.location.href).href.replace(/\/$/, '');
             addPlaylistEntry();
         });
 
         function addPlaylistEntry() {
             const template = document.getElementById('playlist-template').content.cloneNode(true);
             document.getElementById('playlist-container').appendChild(template);
+        }
+
+        // The server decodes `d` once, splits it on ";", then decodes each URL.
+        // So each URL is encoded on its own and the whole value is encoded again.
+        function buildPlaylistUrl(serverAddress, playlists, apiPassword) {
+            const d = playlists.map(p =>
+                (p.sort ? 'sort:' : '') + (p.proxy ? '' : 'no_proxy:') + encodeURIComponent(p.url)
+            ).join(';');
+            let finalUrl = serverAddress + '/playlist/playlist?d=' + encodeURIComponent(d);
+            if (apiPassword) {
+                finalUrl += '&api_password=' + encodeURIComponent(apiPassword);
+            }
+            return finalUrl;
         }
 
         function generateUrl() {
@@ -273,10 +287,8 @@
                     const shouldProxy = entry.querySelector('.proxy-playlist').checked;
                     const shouldSort = entry.querySelector('.sort-playlist').checked;
                     
-                    let definition = (shouldSort ? 'sort:' : '') + (shouldProxy ? '' : 'no_proxy:') + playlistUrl;
-
                     if (playlistUrl.startsWith('http://') || playlistUrl.startsWith('https://')) {
-                        definitions.push(definition);
+                        definitions.push({ url: playlistUrl, sort: shouldSort, proxy: shouldProxy });
                     } else {
                         alert('Invalid URL: ' + playlistUrl + '. URLs must start with http:// or https://');
                         return;
@@ -290,10 +302,7 @@
                 return;
             }
 
-            let finalUrl = serverAddress + '/playlist/playlist?d=' + definitions.join(';');
-            if (apiPassword) {
-                finalUrl += '&api_password=' + encodeURIComponent(apiPassword);
-            }
+            const finalUrl = buildPlaylistUrl(serverAddress, definitions, apiPassword);
             
             document.getElementById('generated-url').textContent = finalUrl;
             document.getElementById('output-section').classList.remove('hidden');

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 
 fn redirect_re() -> &'static Regex {
@@ -27,7 +28,14 @@ pub struct VoeExtractor(pub BaseExtractor);
 
 impl VoeExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -59,7 +67,8 @@ impl VoeExtractor {
             if redirected {
                 return Err(ExtractorError::extract("VOE: too many redirects"));
             }
-            return Box::pin(self.extract_inner(&cap[1], true)).await;
+            let next = resolve_against(&final_url, &cap[1]);
+            return Box::pin(self.extract_inner(&next, true)).await;
         }
 
         // Locate obfuscated payload + script URL.
@@ -67,12 +76,7 @@ impl VoeExtractor {
             .captures(&html)
             .ok_or_else(|| ExtractorError::extract("VOE: obfuscated payload not found"))?;
         let code = cap[1].to_string();
-        let script_url = if cap[2].starts_with("http") {
-            cap[2].to_string()
-        } else {
-            let origin = final_url.split('/').take(3).collect::<Vec<_>>().join("/");
-            format!("{origin}{}", &cap[2])
-        };
+        let script_url = resolve_against(&final_url, &cap[2]);
 
         let (script, _) = self.0.get_text(&script_url, None).await?;
 
@@ -89,8 +93,8 @@ impl VoeExtractor {
             .ok_or_else(|| ExtractorError::extract("VOE: source not found in decoded data"))?
             .to_string();
 
-        let mut headers = self.0.base_headers.clone();
-        headers.insert("referer".to_string(), url.to_string());
+        let headers = self.0.headers_with_defaults(&[("referer", url)]);
+        let source = resolve_against(&final_url, &source);
 
         Ok(ExtractorResult {
             destination_url: source,
@@ -140,7 +144,7 @@ fn voe_decode(ct: &str, luts: &str) -> Result<serde_json::Value, String> {
     // Shift chars by -3
     let shifted: String = decoded_str
         .chars()
-        .map(|c| char::from_u32(c as u32 - 3).unwrap_or(c))
+        .map(|c| char::from_u32((c as u32).wrapping_sub(3)).unwrap_or(c))
         .collect();
 
     // Reverse + base64 decode

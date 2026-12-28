@@ -2,11 +2,11 @@
 
 ## Common parameters
 
-All proxy endpoints accept these common parameters:
+Most proxy endpoints accept these common parameters:
 
 | Parameter | Description |
 |---|---|
-| `d` | Destination URL (required). Plain or base64-encoded. |
+| `d` | Destination URL. Plain or base64-encoded (see below). |
 | `api_password` | API password (required when `APP__AUTH__API_PASSWORD` is set) |
 | `h_<Name>` | Custom upstream request header. `h_Authorization=Bearer+token` sends `Authorization: Bearer token`. |
 
@@ -33,16 +33,14 @@ Note: `+` in query string values is decoded as a space. URL-encode special chara
 
 Destination URLs that contain `&`, `=`, credentials, or other special characters can be base64-encoded to avoid query string parsing issues.
 
-The proxy **automatically detects** whether `d` is a plain URL or base64-encoded — no extra parameter needed.
+The stream, forward, HLS, DASH, EPG, extractor and playlist endpoints detect a base64-encoded `d` automatically. The transcode, Acestream and Telegram endpoints need a plain (percent-encoded) URL.
 
 ### Encode a URL
 
 Using the proxy's built-in endpoint:
 
 ```bash
-curl -X POST http://localhost:8888/base64/encode \
-  -H "Content-Type: application/json" \
-  -d '{"url": "http://provider.com/epg?user=foo&pass=bar"}'
+curl -X POST "http://localhost:8888/base64/encode?url=http%3A%2F%2Fprovider.com%2Fepg%3Fuser%3Dfoo%26pass%3Dbar&api_password=secret"
 ```
 
 Using the command line:
@@ -61,27 +59,45 @@ Then use the encoded value as `d`:
 ### Check if a value is base64
 
 ```bash
-curl "http://localhost:8888/base64/check?d=aHR0cDovL2V4YW1wbGUuY29t"
+curl "http://localhost:8888/base64/check?d=aHR0cDovL2V4YW1wbGUuY29t&api_password=secret"
 ```
 
 ## URL generation (Web UI)
 
-Open `http://localhost:8888/` to access the URL generator — a web form that builds properly encoded proxy URLs for all endpoint types, including HLS, MPD, stream, EPG, and extractor.
+Open `http://localhost:8888/url_generator.html` for a form that builds proxy URLs for the HLS, DASH, stream, extractor, EPG, Xtream, Acestream and Telegram endpoints.
 
-## Encrypted URLs
+## Generated and encrypted URLs
 
-`POST /generate_url` generates a signed, encrypted proxy URL with optional expiration and IP binding.
+`POST /generate_url` builds a proxy URL. It needs no authentication header or query parameter: the `api_password` in the body is the encryption key.
 
 ```bash
 curl -X POST http://localhost:8888/generate_url \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer your-api-password" \
   -d '{
+    "mediaflow_proxy_url": "http://localhost:8888",
     "endpoint": "/proxy/stream",
-    "params": {"d": "https://example.com/video.mp4"},
-    "expiry": 3600,
+    "destination_url": "https://example.com/video.mp4",
+    "api_password": "choose-a-long-secret",
+    "expiration": 3600,
     "ip": "1.2.3.4"
   }'
+# {"url": "http://localhost:8888/_token_.../proxy/stream"}
 ```
 
-Encrypted URLs are useful when sharing proxy URLs with untrusted clients — the destination URL is hidden and the URL cannot be reused after expiry or from a different IP.
+| Field | Description |
+|---|---|
+| `mediaflow_proxy_url` | Required. Public base URL of the proxy, including any path prefix. |
+| `destination_url` | Required. Upstream URL. |
+| `endpoint` | Proxy path, e.g. `/proxy/stream`. |
+| `query_params`, `request_headers`, `response_headers`, `propagate_response_headers` | Objects of strings. |
+| `remove_response_headers` | List of header names. |
+| `filename` | File name hint. |
+| `api_password` | When set, the result is an encrypted URL. When empty, it is a plain query-string URL. |
+| `expiration` | Lifetime in seconds (encrypted URLs only). |
+| `ip` | Only this client IP may use the URL (encrypted URLs only). |
+| `base64_encode_destination` | Base64-encode the destination. |
+| `stream_transformer` | Accepted but not supported: it is not applied to the stream. |
+
+`POST /generate_urls` takes `mediaflow_proxy_url`, `api_password`, `expiration`, `ip` and a `urls` list of the other fields.
+
+An encrypted URL hides the destination. With `expiration` or `ip` set it stops working after that time or from another address.

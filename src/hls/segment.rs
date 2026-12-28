@@ -1,24 +1,96 @@
 /// HLS segment proxy handler.
 ///
 /// Routes `GET /proxy/hls/segment.{ext}` to the upstream origin, optionally
-/// decrypting DRM-protected bytes (Phase 3).
+/// serving a prefetched copy from cache.
+use actix_web::http::header::{HeaderName as ActixHeaderName, HeaderValue as ActixHeaderValue};
+use actix_web::http::Method;
 use actix_web::{
     body::SizedStream,
     web::{self, Bytes},
     HttpRequest, HttpResponse,
 };
 use futures::stream;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    HeaderMap as ReqHeaderMap, HeaderName as ReqHeaderName, HeaderValue as ReqHeaderValue,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::{
     auth::encryption::ProxyData,
     error::{AppError, AppResult},
+    hls::manifest::segment_content_type_for_url,
     hls::prebuffer::HlsPrebuffer,
-    proxy::stream::StreamManager,
-    utils::url::segment_extension,
+    proxy::{handler::upstream_status_becomes_502, stream::StreamManager},
+    utils::base64_url::decode_base64_url,
 };
+
+fn decode_destination(raw: &str) -> String {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else {
+        decode_base64_url(raw).unwrap_or_else(|| raw.to_string())
+    }
+}
+
+fn collect_response_headers(
+    proxy_data: &ProxyData,
+    query: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    if let Some(obj) = proxy_data
+        .response_headers
+        .as_ref()
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() {
+                    headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    for (k, v) in query {
+        if let Some(name) = k.strip_prefix("r_") {
+            if !name.is_empty() && !v.is_empty() {
+                headers.insert(name.to_string(), v.clone());
+            }
+        }
+    }
+    headers
+}
+
+fn collect_remove_headers(query: &HashMap<String, String>) -> Vec<String> {
+    query
+        .get("x_headers")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn apply_response_options(
+    resp: &mut HttpResponse,
+    response_headers: &HashMap<String, String>,
+    remove_headers: &[String],
+) {
+    for name in remove_headers {
+        if let Ok(header_name) = ActixHeaderName::from_str(name.trim()) {
+            resp.headers_mut().remove(header_name);
+        }
+    }
+    for (k, v) in response_headers {
+        if let (Ok(name), Ok(value)) = (ActixHeaderName::from_str(k), ActixHeaderValue::from_str(v))
+        {
+            resp.headers_mut().insert(name, value);
+        }
+    }
+}
 
 /// `GET /proxy/hls/segment.{ext}` — proxy an HLS segment to the client.
 ///
@@ -41,64 +113,161 @@ pub async fn hls_segment_handler(
             .unwrap_or_default();
     let playlist_url = query.get("playlist_url").cloned();
     let has_range = req.headers().contains_key("range");
-    let mut request_headers = HeaderMap::new();
+    let is_head = req.method() == Method::HEAD;
+    let destination = decode_destination(&proxy_data.destination);
+    if destination.is_empty() {
+        return Err(AppError::BadRequest("Missing destination URL".into()));
+    }
+
+    let response_headers = collect_response_headers(&proxy_data, &query);
+    let remove_headers = collect_remove_headers(&query);
+
     let pass_headers = proxy_data
         .request_headers
         .as_ref()
         .and_then(|v| v.as_object())
         .map(|obj| {
             obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .filter_map(|(k, v)| {
+                    let bare = k.strip_prefix("h_").unwrap_or(k);
+                    if bare.eq_ignore_ascii_case("accept-encoding") {
+                        return None;
+                    }
+                    v.as_str().map(|s| (k.clone(), s.to_string()))
+                })
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
 
+    let mut request_headers = ReqHeaderMap::new();
     // Forward the `Range` header so players can seek within segments
     if let Some(range) = req.headers().get("range") {
         request_headers.insert(
-            HeaderName::from_static("range"),
-            HeaderValue::try_from(range.as_bytes())
+            ReqHeaderName::from_static("range"),
+            ReqHeaderValue::try_from(range.as_bytes())
                 .map_err(|e| AppError::Internal(format!("Invalid Range header: {}", e)))?,
         );
     }
 
     // Merge custom request headers from proxy data (h_* params)
     for (k, v) in &pass_headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+        let bare = k.strip_prefix("h_").unwrap_or(k);
+        if bare.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (ReqHeaderName::from_str(k), ReqHeaderValue::from_str(v)) {
             request_headers.insert(name, value);
         }
     }
 
+    // Upstream errors can quote the full URL; report the host only.
+    let host = url::Url::parse(&destination)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown host".to_string());
+    let failed = |_| AppError::Upstream(format!("Failed to fetch segment from {host}"));
+    let refused =
+        |status| AppError::Upstream(format!("Segment host {host} returned status {status}"));
+
+    // HEAD: issue an upstream HEAD and return headers only (never download body).
+    if is_head {
+        let _permit = stream_manager
+            .acquire_host_permit(&destination)
+            .await
+            .map_err(failed)?;
+        let response = stream_manager
+            .forward_request(
+                reqwest::Method::HEAD,
+                destination.clone(),
+                request_headers,
+                Bytes::new(),
+            )
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        if upstream_status_becomes_502(status) {
+            return Err(refused(status));
+        }
+        let upstream_headers = response.headers().clone();
+        let mut resp = HttpResponse::build(
+            actix_web::http::StatusCode::from_u16(status.as_u16())
+                .unwrap_or(actix_web::http::StatusCode::OK),
+        );
+        let content_type = upstream_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .unwrap_or_else(|| segment_content_type_for_url(&destination).to_string());
+        if let Ok(value) = ActixHeaderValue::from_str(&content_type) {
+            resp.insert_header(("content-type", value));
+        }
+        for header_name in [
+            "content-length",
+            "content-range",
+            "accept-ranges",
+            "cache-control",
+        ] {
+            if let Some(v) = upstream_headers.get(header_name) {
+                if let Ok(val) = ActixHeaderValue::from_str(v.to_str().unwrap_or_default()) {
+                    resp.insert_header((header_name, val));
+                }
+            }
+        }
+        resp.force_close();
+        let content_length: u64 = upstream_headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut response = if content_length > 0 {
+            let empty = Box::pin(stream::empty::<Result<Bytes, std::io::Error>>());
+            resp.no_chunking(content_length)
+                .body(SizedStream::new(content_length, empty))
+        } else {
+            resp.body(Bytes::new())
+        };
+        apply_response_options(&mut response, &response_headers, &remove_headers);
+        return Ok(response);
+    }
+
     if let Some(playlist_url) = &playlist_url {
         hls_prebuffer
-            .on_segment_request(playlist_url, &proxy_data.destination)
+            .on_segment_request(playlist_url, &pass_headers, &destination)
             .await;
     }
 
     if !has_range {
-        if let Some(bytes) = hls_prebuffer
-            .get_cached_segment(&proxy_data.destination, &pass_headers)
+        if let Some(cached) = hls_prebuffer
+            .get_cached_segment_with_meta(&destination, &pass_headers)
             .await
         {
-            metrics.add_bytes_out(bytes.len() as u64);
-            let content_len = bytes.len();
-            let mut resp = HttpResponse::Ok();
-            resp.content_type(hls_segment_content_type(&proxy_data.destination));
-            resp.insert_header(("cache-control", "no-cache"));
-            resp.insert_header((
-                actix_web::http::header::CONTENT_LENGTH,
-                content_len.to_string(),
-            ));
-            apply_custom_headers(&mut resp, &proxy_data.response_headers);
-            resp.force_close();
-
-            return Ok(resp.no_chunking(content_len as u64).body(bytes));
+            metrics.add_bytes_out(cached.bytes.len() as u64);
+            let content_len = cached.bytes.len();
+            let content_type = cached
+                .content_type
+                .unwrap_or_else(|| segment_content_type_for_url(&destination).to_string());
+            let mut response = HttpResponse::Ok()
+                .content_type(content_type)
+                .insert_header(("cache-control", "no-cache"))
+                .insert_header((
+                    actix_web::http::header::CONTENT_LENGTH,
+                    content_len.to_string(),
+                ))
+                .force_close()
+                .no_chunking(content_len as u64)
+                .body(cached.bytes);
+            apply_response_options(&mut response, &response_headers, &remove_headers);
+            return Ok(response);
         }
     }
 
     let (upstream_status, upstream_headers, stream_opt) = stream_manager
-        .create_stream(proxy_data.destination.clone(), request_headers, false)
-        .await?;
+        .create_stream_passthrough(destination.clone(), request_headers, reqwest::Method::GET)
+        .await
+        .map_err(failed)?;
+    if upstream_status_becomes_502(upstream_status) {
+        return Err(refused(upstream_status));
+    }
 
     // Mirror the upstream status (200 or 206 Partial Content)
     let mut resp = HttpResponse::build(
@@ -106,19 +275,25 @@ pub async fn hls_segment_handler(
             .unwrap_or(actix_web::http::StatusCode::OK),
     );
 
-    // Forward content-type, content-length, content-range, accept-ranges
-    for header_name in &[
-        "content-type",
+    let content_type = upstream_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| segment_content_type_for_url(&destination).to_string());
+    if let Ok(value) = ActixHeaderValue::from_str(&content_type) {
+        resp.insert_header(("content-type", value));
+    }
+
+    // Forward content-length, content-range, accept-ranges, cache-control
+    for header_name in [
         "content-length",
         "content-range",
         "accept-ranges",
         "cache-control",
     ] {
-        if let Some(v) = upstream_headers.get(*header_name) {
-            if let Ok(val) =
-                actix_web::http::header::HeaderValue::from_str(v.to_str().unwrap_or_default())
-            {
-                resp.insert_header((*header_name, val));
+        if let Some(v) = upstream_headers.get(header_name) {
+            if let Ok(val) = ActixHeaderValue::from_str(v.to_str().unwrap_or_default()) {
+                resp.insert_header((header_name, val));
             }
         }
     }
@@ -129,18 +304,10 @@ pub async fn hls_segment_handler(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    apply_custom_headers(&mut resp, &proxy_data.response_headers);
-
     // Tell actix-web to close the TCP connection after this response.
-    // HLS segments are independent one-shot fetches; reusing a keepalive
-    // connection across segments causes "Error reading HTTP response: End of
-    // file" in FFmpeg/mpv whenever the proxy's keepalive timer fires between
-    // fetches (actix-web default: 5 s).  force_close() is the correct
-    // actix-web 4 API — inserting a raw "Connection: close" header is silently
-    // ignored because actix-web manages that hop-by-hop header internally.
     resp.force_close();
 
-    match stream_opt {
+    let mut response = match stream_opt {
         Some(stream) => {
             use futures::StreamExt;
             let metrics_clone = std::sync::Arc::clone(&metrics);
@@ -154,46 +321,18 @@ pub async fn hls_segment_handler(
             );
             let response_stream = crate::proxy::stream::ResponseStream::new(stream_with_progress);
             if content_length > 0 {
-                Ok(resp
-                    .no_chunking(content_length)
-                    .body(SizedStream::new(content_length, response_stream)))
+                resp.no_chunking(content_length)
+                    .body(SizedStream::new(content_length, response_stream))
             } else {
-                Ok(resp.streaming(response_stream))
+                resp.streaming(response_stream)
             }
         }
         None => {
             let empty = Box::pin(stream::empty::<Result<Bytes, std::io::Error>>());
-            Ok(resp
-                .no_chunking(content_length)
-                .body(SizedStream::new(content_length, empty)))
+            resp.no_chunking(content_length)
+                .body(SizedStream::new(content_length, empty))
         }
-    }
-}
-
-fn hls_segment_content_type(url: &str) -> &'static str {
-    match segment_extension(url) {
-        "ts" => "video/mp2t",
-        "m4s" | "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
-}
-
-fn apply_custom_headers(
-    resp: &mut actix_web::HttpResponseBuilder,
-    custom: &Option<serde_json::Value>,
-) {
-    if let Some(custom) = custom {
-        if let Some(map) = custom.as_object() {
-            for (k, v) in map {
-                if let Some(v_str) = v.as_str() {
-                    if let (Ok(name), Ok(val)) = (
-                        actix_web::http::header::HeaderName::from_str(k),
-                        actix_web::http::header::HeaderValue::from_str(v_str),
-                    ) {
-                        resp.insert_header((name, val));
-                    }
-                }
-            }
-        }
-    }
+    };
+    apply_response_options(&mut response, &response_headers, &remove_headers);
+    Ok(response)
 }

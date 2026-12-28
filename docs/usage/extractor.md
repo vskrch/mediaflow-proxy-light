@@ -2,7 +2,7 @@
 
 `GET /extractor/video` — extract a direct stream URL from a video hosting page.
 
-## Supported hosts (24)
+## Supported hosts (25)
 
 Host names are **case-insensitive** — `VidFast`, `vidfast`, and `VIDFAST` are all accepted.
 
@@ -22,6 +22,7 @@ Host names are **case-insensitive** — `VidFast`, `vidfast`, and `VIDFAST` are 
 | `Okru` | ok.ru / odnoklassniki |
 | `Sportsonline` | Sportsonline / Sportzonline live streams |
 | `Streamtape` | |
+| `StreamHG` | |
 | `StreamWish` | |
 | `Supervideo` | |
 | `TurboVidPlay` | |

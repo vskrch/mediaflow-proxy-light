@@ -1,4 +1,15 @@
 // Speed test functionality
+
+// Directory of this page, so a reverse-proxy path prefix is kept.
+function serverBaseUrl() {
+    return new URL('.', window.location.href).href.replace(/\/$/, '');
+}
+
+// Provider and server text must be shown as text, never as markup.
+function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 class MediaFlowSpeedTest {
     constructor() {
         this.config = null;
@@ -75,8 +86,7 @@ class MediaFlowSpeedTest {
 
     initializeForm() {
         // Set current URL as default MediaFlow URL
-        const currentUrl = new URL(window.location.href);
-        const baseUrl = `${currentUrl.protocol}//${currentUrl.host}`;
+        const baseUrl = serverBaseUrl();
         const firstServerUrl = document.querySelector('.server-url');
         firstServerUrl.value = baseUrl;
         firstServerUrl.placeholder = `${baseUrl} (Current Instance)`;
@@ -251,9 +261,14 @@ class MediaFlowSpeedTest {
             const password = override || mainPassword;
 
             if (url) {
+                const baseName = name || new URL(url).host;
+                let uniqueName = baseName;
+                for (let n = 2; this.servers.some(s => s.name === uniqueName); n++) {
+                    uniqueName = `${baseName} (${n})`;
+                }
                 this.servers.push({
                     url: url,
-                    name: name || new URL(url).host,
+                    name: uniqueName,
                     api_password: password || null
                 });
             }
@@ -362,13 +377,13 @@ class MediaFlowSpeedTest {
                     <div class="flex items-center space-x-2 p-3 border border-gray-200 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
                         <input
                             type="checkbox"
-                            id="cdn-${location}"
+                            id="cdn-${escapeHtml(location)}"
                             class="cdn-checkbox rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500"
                             ${this.selectedCdns.has(location) ? 'checked' : ''}
-                            data-location="${location}"
+                            data-location="${escapeHtml(location)}"
                         >
-                        <label for="cdn-${location}" class="text-sm font-medium text-gray-700 dark:text-gray-300 cursor-pointer flex-1">
-                            ${location}
+                        <label for="cdn-${escapeHtml(location)}" class="text-sm font-medium text-gray-700 dark:text-gray-300 cursor-pointer flex-1">
+                            ${escapeHtml(location)}
                         </label>
                     </div>
                 `).join('');
@@ -439,10 +454,6 @@ class MediaFlowSpeedTest {
         const apiKey = document.getElementById('apiKey').value;
         const currentApiPassword = document.getElementById('currentApiPassword').value;
 
-        // Use current MediaFlow instance for fetching CDN configuration
-        const currentUrl = new URL(window.location.href);
-        const baseUrl = `${currentUrl.protocol}//${currentUrl.host}`;
-
         const requestBody = {
             provider: provider,
             api_key: apiKey || null,
@@ -455,7 +466,8 @@ class MediaFlowSpeedTest {
 
         // Build URL with api_password as query parameter if provided
         // This is more reliable than headers when behind reverse proxies
-        let configUrl = '/speedtest/config';
+        // Use the current MediaFlow instance for the CDN configuration.
+        let configUrl = `${serverBaseUrl()}/speedtest/config`;
         if (currentApiPassword) {
             configUrl += `?api_password=${encodeURIComponent(currentApiPassword)}`;
         }
@@ -467,8 +479,8 @@ class MediaFlowSpeedTest {
         });
 
         if (!response.ok) {
-            const error = await response.json();
-            throw new Error(error.detail || 'Failed to load configuration');
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.detail || error.error || 'Failed to load configuration');
         }
 
         this.config = await response.json();
@@ -610,7 +622,7 @@ class MediaFlowSpeedTest {
             if (server.api_password) {
                 testUrl += `&api_password=${encodeURIComponent(server.api_password)}`;
             }
-            testKey = `${location}_${server.name}`;
+            testKey = `${location}_${this.servers.indexOf(server)}`;
         } else {
             testUrl = url;
         }
@@ -661,6 +673,13 @@ class MediaFlowSpeedTest {
         const abortController = new AbortController();
         this.activeAbortControllers.add(abortController);
 
+        // A stalled fetch or read never returns by itself.
+        let timedOut = false;
+        const timer = setTimeout(() => {
+            timedOut = true;
+            abortController.abort();
+        }, duration * 1000);
+
         try {
             // Check if test was cancelled before starting
             if (this.testCancelled) {
@@ -688,7 +707,15 @@ class MediaFlowSpeedTest {
                     throw new Error('Test cancelled');
                 }
 
-                const {done, value} = await reader.read();
+                let chunk;
+                try {
+                    chunk = await reader.read();
+                } catch (error) {
+                    // Time is up: measure what arrived.
+                    if (timedOut && !this.testCancelled && totalBytes > 0) break;
+                    throw error;
+                }
+                const {done, value} = chunk;
 
                 if (done) break;
 
@@ -721,8 +748,12 @@ class MediaFlowSpeedTest {
             if (error.name === 'AbortError' && this.testCancelled) {
                 throw new Error('Test cancelled');
             }
+            if (timedOut && !this.testCancelled) {
+                throw new Error('Timed out with no data');
+            }
             throw new Error(`Network error: ${error.message}`);
         } finally {
+            clearTimeout(timer);
             // Clean up the abort controller
             this.activeAbortControllers.delete(abortController);
         }
@@ -751,7 +782,7 @@ class MediaFlowSpeedTest {
         }
 
         const speedText = result.error
-            ? `<span class="text-red-500">Error: ${result.error}</span>`
+            ? `<span class="text-red-500">Error: ${escapeHtml(result.error)}</span>`
             : `<span class="text-green-500 font-bold">${result.speed_mbps} Mbps</span>`;
 
         const badgeColor = testType === 'proxy'
@@ -760,9 +791,9 @@ class MediaFlowSpeedTest {
 
         card.innerHTML = `
                     <div class="flex justify-between items-center mb-2">
-                        <h3 class="font-semibold text-gray-800 dark:text-white">${result.location}</h3>
+                        <h3 class="font-semibold text-gray-800 dark:text-white">${escapeHtml(result.location)}</h3>
                         <span class="text-xs px-2 py-1 rounded ${badgeColor}">
-                            ${result.server_name}
+                            ${escapeHtml(result.server_name)}
                         </span>
                         </div>
                     <div class="text-2xl font-bold mb-1">
@@ -883,7 +914,7 @@ class MediaFlowSpeedTest {
             return `
                         <div class="border-2 ${rankClass} rounded-lg p-4">
                             <div class="flex items-center justify-between mb-2">
-                                <h4 class="font-semibold text-gray-800 dark:text-white">${server.name}</h4>
+                                <h4 class="font-semibold text-gray-800 dark:text-white">${escapeHtml(server.name)}</h4>
                                 <span class="text-lg">${rankIcon}</span>
                     </div>
                             <div class="space-y-1 text-sm">
@@ -897,7 +928,7 @@ class MediaFlowSpeedTest {
                 </div>
                                 <div class="flex justify-between">
                                     <span class="text-gray-600 dark:text-gray-400">Best Location:</span>
-                                    <span class="font-medium">${server.bestLocation}</span>
+                                    <span class="font-medium">${escapeHtml(server.bestLocation)}</span>
                 </div>
                                 <div class="flex justify-between">
                                     <span class="text-gray-600 dark:text-gray-400">Tests:</span>
@@ -1221,15 +1252,15 @@ class MediaFlowSpeedTest {
 
             return `
                         <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
-                            <h3 class="font-semibold text-lg text-gray-800 dark:text-white mb-3">${location}</h3>
+                            <h3 class="font-semibold text-lg text-gray-800 dark:text-white mb-3">${escapeHtml(location)}</h3>
                             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                                 ${proxyResults.map(result => `
                                     <div class="space-y-2">
                                         <div class="flex items-center space-x-2">
-                                            <span class="text-xs px-2 py-1 bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 rounded">${result.server_name}</span>
+                                            <span class="text-xs px-2 py-1 bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 rounded">${escapeHtml(result.server_name)}</span>
                                         </div>
                                         ${result.error ? `
-                                            <div class="text-red-500">Error: ${result.error}</div>
+                                            <div class="text-red-500">Error: ${escapeHtml(result.error)}</div>
                                         ` : `
                                             <div class="text-xl font-bold text-blue-600 dark:text-blue-400">${result.speed_mbps} Mbps</div>
                                             <div class="text-sm text-gray-600 dark:text-gray-400">
@@ -1245,7 +1276,7 @@ class MediaFlowSpeedTest {
                                             <span class="text-xs px-2 py-1 bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200 rounded">Direct</span>
                                         </div>
                                         ${directResult.error ? `
-                                            <div class="text-red-500">Error: ${directResult.error}</div>
+                                            <div class="text-red-500">Error: ${escapeHtml(directResult.error)}</div>
                                         ` : `
                                             <div class="text-xl font-bold text-gray-600 dark:text-gray-400">${directResult.speed_mbps} Mbps</div>
                                             <div class="text-sm text-gray-600 dark:text-gray-400">

@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use regex::Regex;
-use rquest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    build_chrome_client, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    headers_to_rquest, resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError,
+    ExtractorResult, RouteResolver,
 };
 
 // ---------------------------------------------------------------------------
@@ -162,33 +162,42 @@ fn parse_uprot_html(html: &str) -> Option<String> {
 
 pub struct MaxstreamExtractor {
     pub base: BaseExtractor,
-    chrome_client: rquest::Client,
 }
 
 impl MaxstreamExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        let chrome_client = build_chrome_client(proxy_url.as_deref());
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
         Self {
-            base: BaseExtractor::new(request_headers, proxy_url),
-            chrome_client,
+            base: BaseExtractor::with_resolver(request_headers, resolver),
         }
     }
 
     /// Fetch a URL with the Chrome-impersonating client and return (body, final_url).
-    async fn chrome_get(&self, url: &str) -> Result<(String, String), ExtractorError> {
-        let resp = self
-            .chrome_client
+    async fn chrome_get(
+        &self,
+        url: &str,
+        extra_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(String, String), ExtractorError> {
+        let client = self.base.chrome_client_for(url)?;
+        let headers = headers_to_rquest(&self.base.merged_headers(extra_headers));
+        let resp = client
             .get(url)
-            .headers(HeaderMap::new())
+            .headers(headers)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(ExtractorError::Http {
                 status,
-                message: format!("HTTP {status} from {url}"),
+                message: format!("HTTP {status}"),
             });
         }
 
@@ -196,7 +205,7 @@ impl MaxstreamExtractor {
         let text = resp
             .text()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
         Ok((text, final_url))
     }
 
@@ -216,9 +225,9 @@ impl MaxstreamExtractor {
                 break;
             }
 
-            let (text, _) = self.chrome_get(&current).await?;
+            let (text, final_url) = self.chrome_get(&current, None).await?;
             let next = match parse_uprot_html(&text) {
-                Some(u) => u,
+                Some(u) => resolve_against(&final_url, &u),
                 None => break,
             };
             if next == current {
@@ -236,7 +245,10 @@ impl MaxstreamExtractor {
             .captures(html)
             .ok_or_else(|| ExtractorError::extract("Maxstream: packed JS not found"))?;
 
-        let s1 = &cap[2];
+        let s1 = cap
+            .get(2)
+            .ok_or_else(|| ExtractorError::extract("Maxstream: packed JS malformed"))?
+            .as_str();
         let terms: Vec<&str> = s1.split('|').collect();
 
         let urlset_idx = terms
@@ -252,12 +264,22 @@ impl MaxstreamExtractor {
             .position(|&t| t == "sources")
             .ok_or_else(|| ExtractorError::extract("Maxstream: sources not found"))?;
 
-        let reversed_elements: Vec<&str> = terms[urlset_idx + 1..hls_idx]
+        let urlset_start = urlset_idx
+            .checked_add(1)
+            .ok_or_else(|| ExtractorError::extract("Maxstream: invalid urlset index"))?;
+        let hls_start = hls_idx
+            .checked_add(1)
+            .ok_or_else(|| ExtractorError::extract("Maxstream: invalid hls index"))?;
+        let reversed_elements: Vec<&str> = terms
+            .get(urlset_start..hls_idx)
+            .ok_or_else(|| ExtractorError::extract("Maxstream: unexpected packed symbol order"))?
             .iter()
             .rev()
             .cloned()
             .collect();
-        let first_part: Vec<&str> = terms[hls_idx + 1..sources_idx]
+        let first_part: Vec<&str> = terms
+            .get(hls_start..sources_idx)
+            .ok_or_else(|| ExtractorError::extract("Maxstream: unexpected packed symbol order"))?
             .iter()
             .rev()
             .cloned()
@@ -311,7 +333,7 @@ impl Extractor for MaxstreamExtractor {
         let fixed_url = msf_re().replace(url, "/mse/").into_owned();
 
         // Fetch the initial uprot page (uses Chrome TLS fingerprint for bypass).
-        let (html1, _) = self.chrome_get(&fixed_url).await?;
+        let (html1, html1_url) = self.chrome_get(&fixed_url, None).await?;
 
         // Parse the first page for the redirect URL.
         let first_hop = parse_uprot_html(&html1).ok_or_else(|| {
@@ -319,43 +341,46 @@ impl Extractor for MaxstreamExtractor {
                 "Maxstream: uprot redirect link not found (captcha may be required)",
             )
         })?;
+        let first_hop = resolve_against(&html1_url, &first_hop);
 
         // Follow the full redirect chain to the final maxstream.video player URL.
         let maxstream_url = self.follow_uprots_chain(&first_hop).await?;
 
         // Fetch the player page.
-        let mut extra_hdrs = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str("en-US,en;q=0.5") {
-            extra_hdrs.insert(HeaderName::from_static("accept-language"), v);
-        }
-        let resp = self
-            .chrome_client
+        let mut extra_hdrs = HashMap::new();
+        extra_hdrs.insert("accept-language".to_string(), "en-US,en;q=0.5".to_string());
+        let player_client = self.base.chrome_client_for(&maxstream_url)?;
+        let resp = player_client
             .get(&maxstream_url)
-            .headers(extra_hdrs)
+            .headers(headers_to_rquest(
+                &self.base.merged_headers(Some(&extra_hdrs)),
+            ))
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(ExtractorError::Http {
                 status,
-                message: format!("HTTP {status} from {maxstream_url}"),
+                message: format!("HTTP {status}"),
             });
         }
+        let player_final_url = resp.url().to_string();
         let html2 = resp
             .text()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
-        let mut result_headers = self.base.base_headers.clone();
-        result_headers.insert("referer".to_string(), maxstream_url.clone());
+        let result_headers = self
+            .base
+            .headers_with_defaults(&[("referer", maxstream_url.as_str())]);
 
         // Fix 5: Try the direct `sources:[{src:"..."` pattern first.
         if let Some(cap) = direct_sources_re().captures(&html2) {
             if let Some(m) = cap.get(1) {
                 return Ok(ExtractorResult {
-                    destination_url: m.as_str().to_string(),
+                    destination_url: resolve_against(&player_final_url, m.as_str()),
                     request_headers: result_headers,
                     mediaflow_endpoint: "hls_manifest_proxy",
                 });
@@ -383,4 +408,21 @@ fn url_host(url: &str) -> &str {
         .split('/')
         .next()
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2_maxstream_unexpected_symbol_order_errors_instead_of_panicking() {
+        // `hls` before `urlset`, so slicing urlset_idx+1..hls_idx would panic.
+        let html =
+            r#"eval(function(p,a,c,k,e,d){return p}('x',62,2,'hls|urlset'.split('|'),0,{}))"#;
+        let err = MaxstreamExtractor::unpack_player_js(html).unwrap_err();
+        assert!(err.to_string().contains("Maxstream"));
+
+        let html2 = r#"eval(function(p,a,c,k,e,d){return p}('x',62,3,'urlset|sources|hls'.split('|'),0,{}))"#;
+        assert!(MaxstreamExtractor::unpack_player_js(html2).is_err());
+    }
 }

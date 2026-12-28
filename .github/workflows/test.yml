@@ -52,7 +52,8 @@ jobs:
           cargo test --release --test auth_tests --test config_tests -- --test-threads=1
 
       - name: Install cargo-machete
-        run: cargo install cargo-machete --locked
+        # Pinned: newer releases need a newer Rust than RUST_VERSION.
+        run: cargo install cargo-machete --version 0.9.1 --locked
 
       - name: Audit unused dependencies
         run: cargo machete

@@ -1,7 +1,9 @@
 use config::{Map, Value};
+use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use tracing::warn;
 use url::Url;
@@ -408,6 +410,145 @@ pub struct ExtractorConfig {
 }
 
 // ---------------------------------------------------------------------------
+// WARP config
+// ---------------------------------------------------------------------------
+
+fn default_warp_binary() -> String {
+    "usque".to_string()
+}
+fn default_warp_transport() -> String {
+    "auto".to_string()
+}
+fn default_warp_startup_wait() -> u64 {
+    20
+}
+fn default_warp_probe_url() -> String {
+    "https://www.cloudflare.com/cdn-cgi/trace".to_string()
+}
+fn default_warp_probe_interval() -> u64 {
+    60
+}
+
+fn de_lenient_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringVisitor;
+
+    impl serde::de::Visitor<'_> for StringVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string, number or boolean")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
+            Ok(value)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(StringVisitor)
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WarpConfig {
+    /// Enable the embedded userspace WARP tunnel (usque supervisor).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path or name on PATH of the usque binary.
+    #[serde(
+        default = "default_warp_binary",
+        deserialize_with = "de_lenient_string"
+    )]
+    pub binary: String,
+    /// Loopback SOCKS5 port. 0 picks a free port once at startup.
+    #[serde(default)]
+    pub port: u16,
+    /// Pinned usque identity JSON, or base64 of it. Secret.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub config: String,
+    /// Cloudflare Zero Trust team JWT for registration. Secret.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub team_token: String,
+    /// Directory for the auto-registered identity. Empty = private OS temp dir.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub state_dir: String,
+    /// Transport mode: auto, quic or http2.
+    #[serde(
+        default = "default_warp_transport",
+        deserialize_with = "de_lenient_string"
+    )]
+    pub transport: String,
+    /// Seconds to hold back listening while the first connection comes up.
+    #[serde(default = "default_warp_startup_wait")]
+    pub startup_wait: u64,
+    /// URL probed through the tunnel for health/exit information.
+    #[serde(
+        default = "default_warp_probe_url",
+        deserialize_with = "de_lenient_string"
+    )]
+    pub probe_url: String,
+    /// Seconds between health probes (minimum 1).
+    #[serde(default = "default_warp_probe_interval")]
+    pub probe_interval: u64,
+}
+
+impl Default for WarpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: default_warp_binary(),
+            port: 0,
+            config: String::new(),
+            team_token: String::new(),
+            state_dir: String::new(),
+            transport: default_warp_transport(),
+            startup_wait: default_warp_startup_wait(),
+            probe_url: default_warp_probe_url(),
+            probe_interval: default_warp_probe_interval(),
+        }
+    }
+}
+
+impl fmt::Debug for WarpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret = |value: &str| if value.is_empty() { "[unset]" } else { "[set]" };
+        f.debug_struct("WarpConfig")
+            .field("enabled", &self.enabled)
+            .field("binary", &self.binary)
+            .field("port", &self.port)
+            .field("config", &secret(&self.config))
+            .field("team_token", &secret(&self.team_token))
+            .field("state_dir", &self.state_dir)
+            .field("transport", &self.transport)
+            .field("startup_wait", &self.startup_wait)
+            .field("probe_url", &self.probe_url)
+            .field("probe_interval", &self.probe_interval)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Forward config
 // ---------------------------------------------------------------------------
 
@@ -493,6 +634,8 @@ pub struct Config {
     pub extractor: ExtractorConfig,
     #[serde(default)]
     pub forward: ForwardConfig,
+    #[serde(default)]
+    pub warp: WarpConfig,
     /// Log filter directive (e.g. "debug", "info", "mediaflow_proxy_light=debug,info").
     /// Overrides the RUST_LOG env var when set.
     #[serde(default = "default_log_level")]
@@ -513,11 +656,86 @@ pub struct ProxyRoute {
     pub config: ProxyRouteConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RouteSpecificity {
+    /// 0 = bare `*` fallback, 1 = wildcard host, 2 = exact host.
+    host_kind: u8,
+    /// Number of literal (non-wildcard) host characters.
+    host_weight: usize,
+    /// Length of the path part, so a path route beats its bare host.
+    path_weight: usize,
+    /// 0 = `all://`, 1 = scheme-specific (`http://` / `https://`).
+    scheme_specific: u8,
+}
+
+fn route_specificity(raw: &str) -> RouteSpecificity {
+    let (scheme_specific, host_part) = if let Some(rest) = raw.strip_prefix("all://") {
+        (0, rest)
+    } else if let Some((_, rest)) = raw.split_once("://") {
+        (1, rest)
+    } else {
+        (0, raw)
+    };
+    let (host_pattern, path) = host_part.split_once('/').unwrap_or((host_part, ""));
+    let path_weight = if host_part.contains('/') {
+        path.len() + 1
+    } else {
+        0
+    };
+
+    let has_star = host_pattern.contains('*');
+    let host_kind = if !has_star {
+        2
+    } else if host_pattern == "*" {
+        0
+    } else {
+        1
+    };
+    let host_weight = if has_star {
+        host_pattern.chars().filter(|c| *c != '*').count()
+    } else {
+        host_pattern.chars().count()
+    };
+
+    RouteSpecificity {
+        host_kind,
+        host_weight,
+        path_weight,
+        scheme_specific,
+    }
+}
+
+fn compile_route_pattern(raw: &str) -> Result<Regex, regex::Error> {
+    let (scheme_regex, rest) = if let Some(rest) = raw.strip_prefix("all://") {
+        ("(http|https)://".to_string(), rest)
+    } else if let Some((scheme, rest)) = raw.split_once("://") {
+        (format!("{}://", regex::escape(scheme)), rest)
+    } else {
+        (String::new(), raw)
+    };
+
+    let has_path = rest.contains('/');
+    let mut body = String::new();
+    for ch in rest.chars() {
+        match ch {
+            '*' => body.push_str("[^/]*"),
+            _ => body.push_str(&regex::escape(&ch.to_string())),
+        }
+    }
+    let mut pattern = format!("^{}{}", scheme_regex, body);
+    // Exact host patterns must not match a longer hostname that merely shares
+    // a prefix (e.g. `https://example.com` vs `https://example.com.evil`).
+    if !has_path && rest != "*" && !rest.ends_with('*') {
+        pattern.push_str("(?:[:/?#]|$)");
+    }
+    Regex::new(&pattern)
+}
+
 #[derive(Debug, Clone)]
 pub struct ProxyRouter {
     default_proxy: Option<String>,
     all_proxy: bool,
-    routes: Vec<ProxyRoute>,
+    routes: Vec<(ProxyRoute, RouteSpecificity, String)>,
 }
 
 impl ProxyRouter {
@@ -529,33 +747,37 @@ impl ProxyRouter {
         let mut routes = Vec::new();
 
         for (pattern, config) in routes_config {
-            let pattern = pattern
-                .replace(".", "\\.")
-                .replace("*", "[^/]*")
-                .replace("all://", "(http|https)://");
-
-            match Regex::new(&format!("^{}", pattern)) {
-                Ok(regex) => {
-                    routes.push(ProxyRoute {
+            let specificity = route_specificity(&pattern);
+            match compile_route_pattern(&pattern) {
+                Ok(regex) => routes.push((
+                    ProxyRoute {
                         pattern: regex,
                         config,
-                    });
-                }
+                    },
+                    specificity,
+                    pattern,
+                )),
                 Err(e) => {
                     tracing::error!("Invalid route pattern '{}': {}", pattern, e);
                 }
             }
         }
 
-        // Sort routes by specificity (fewer wildcards = more specific = higher priority)
+        // Most specific first: exact host, then longer wildcard, then bare `*`.
+        // At equal host specificity a scheme-specific pattern beats `all://`.
+        // The original pattern is the final tie-break so ordering is total and
+        // deterministic regardless of HashMap iteration order.
         routes.sort_by(|a, b| {
-            let a_wildcards = a.pattern.as_str().matches("[^/]*").count();
-            let b_wildcards = b.pattern.as_str().matches("[^/]*").count();
-            b_wildcards.cmp(&a_wildcards)
+            b.1.host_kind
+                .cmp(&a.1.host_kind)
+                .then_with(|| b.1.host_weight.cmp(&a.1.host_weight))
+                .then_with(|| b.1.scheme_specific.cmp(&a.1.scheme_specific))
+                .then_with(|| b.1.path_weight.cmp(&a.1.path_weight))
+                .then_with(|| a.2.cmp(&b.2))
         });
 
         Self {
-            default_proxy,
+            default_proxy: default_proxy.filter(|p| !p.trim().is_empty()),
             all_proxy,
             routes,
         }
@@ -574,10 +796,19 @@ impl ProxyRouter {
             Ok(parsed_url) => {
                 let url_str = parsed_url.as_str();
 
-                for route in &self.routes {
+                for (route, _, _) in &self.routes {
                     if route.pattern.is_match(url_str) {
-                        tracing::debug!("Matched route pattern: {}", route.pattern.as_str());
-                        return Some(route.config.clone());
+                        let mut config = route.config.clone();
+                        if config.proxy
+                            && config
+                                .proxy_url
+                                .as_deref()
+                                .map(|u| u.trim().is_empty())
+                                .unwrap_or(true)
+                        {
+                            config.proxy_url = self.default_proxy.clone();
+                        }
+                        return Some(config);
                     }
                 }
 
@@ -590,7 +821,7 @@ impl ProxyRouter {
                 }
             }
             Err(e) => {
-                tracing::error!("Failed to parse URL '{}': {}", url, e);
+                tracing::error!("Failed to parse URL: {}", e);
             }
         }
 
@@ -600,6 +831,78 @@ impl ProxyRouter {
     pub fn default_proxy(&self) -> &Option<String> {
         &self.default_proxy
     }
+
+    pub fn all_proxy(&self) -> bool {
+        self.all_proxy
+    }
+}
+
+/// Whether `proxy_url` is set but nothing sends traffic through it. Releases
+/// before this one used it for everything even with `all_proxy` off.
+pub fn proxy_url_is_unused(config: &ProxyConfig) -> bool {
+    config
+        .proxy_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+        && !config.all_proxy
+        && !config
+            .transport_routes
+            .values()
+            .any(|route| route.proxy && route.proxy_url.as_deref().is_none_or(str::is_empty))
+}
+
+/// Validate proxy routing invariants at startup. A route that opts into a
+/// proxy must have a proxy URL either on the route itself or as the global
+/// default; it must never silently fall back to a direct connection.
+pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), config::ConfigError> {
+    let default_present = config
+        .proxy_url
+        .as_deref()
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+
+    if config.all_proxy && !default_present {
+        return Err(config::ConfigError::Message(
+            "proxy.all_proxy is true but proxy.proxy_url is not set".to_string(),
+        ));
+    }
+
+    // `Proxy::all` takes any scheme, and connects directly for unknown ones.
+    let usable = |url: &str| {
+        let scheme = url::Url::parse(url).map(|u| u.scheme().to_string());
+        let known = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+        url.trim().is_empty()
+            || (scheme.is_ok_and(|s| known.contains(&s.as_str()))
+                && reqwest::Proxy::all(url).is_ok())
+    };
+    if !config.proxy_url.as_deref().map(usable).unwrap_or(true) {
+        return Err(config::ConfigError::Message(
+            "proxy.proxy_url is not a usable proxy URL".to_string(),
+        ));
+    }
+
+    let mut patterns: Vec<&String> = config.transport_routes.keys().collect();
+    patterns.sort();
+    for pattern in patterns {
+        let route = &config.transport_routes[pattern];
+        let route_url_present = route
+            .proxy_url
+            .as_deref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false);
+        if route.proxy && !route.proxy_url.as_deref().map(usable).unwrap_or(true) {
+            return Err(config::ConfigError::Message(format!(
+                "proxy.transport_routes['{pattern}'] has a proxy_url that is not usable"
+            )));
+        }
+        if route.proxy && !route_url_present && !default_present {
+            return Err(config::ConfigError::Message(format!(
+                "proxy.transport_routes['{pattern}'] has proxy=true but no proxy_url, \
+                 and proxy.proxy_url is not set"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +957,18 @@ impl Config {
             // EPG
             .set_default("epg.cache_ttl", 3600)?
             // Extractor
-            .set_default("extractor.byparr_timeout", 60)?;
+            .set_default("extractor.byparr_timeout", 60)?
+            // WARP
+            .set_default("warp.enabled", false)?
+            .set_default("warp.binary", "usque")?
+            .set_default("warp.port", 0)?
+            .set_default("warp.config", "")?
+            .set_default("warp.team_token", "")?
+            .set_default("warp.state_dir", "")?
+            .set_default("warp.transport", "auto")?
+            .set_default("warp.startup_wait", 20)?
+            .set_default("warp.probe_url", "https://www.cloudflare.com/cdn-cgi/trace")?
+            .set_default("warp.probe_interval", 60)?;
 
         if let Ok(config_path) = std::env::var("CONFIG_PATH") {
             let path = Path::new(&config_path);
@@ -670,6 +984,68 @@ impl Config {
                 .separator("__")
                 .try_parsing(true),
         );
+
+        // The environment source uses try_parsing, which turns all-digit values
+        // into integers and lower-case true/false into booleans. Every String
+        // option must stay a verbatim string, so override them with the raw
+        // environment value.
+        const RAW_STRING_ENV_KEYS: &[(&str, &str)] = &[
+            ("APP__SERVER__HOST", "server.host"),
+            ("APP__SERVER__PATH", "server.path"),
+            ("APP__AUTH__API_PASSWORD", "auth.api_password"),
+            ("APP__PROXY__PROXY_URL", "proxy.proxy_url"),
+            ("APP__REDIS__URL", "redis.url"),
+            ("APP__REDIS__CACHE_NAMESPACE", "redis.cache_namespace"),
+            ("APP__TELEGRAM__API_HASH", "telegram.api_hash"),
+            ("APP__TELEGRAM__SESSION_STRING", "telegram.session_string"),
+            ("APP__ACESTREAM__HOST", "acestream.host"),
+            ("APP__ACESTREAM__ACCESS_TOKEN", "acestream.access_token"),
+            ("APP__TRANSCODE__VIDEO_BITRATE", "transcode.video_bitrate"),
+            ("APP__EXTRACTOR__BYPARR_URL", "extractor.byparr_url"),
+            ("APP__FORWARD__PUBLIC_IP", "forward.public_ip"),
+            ("APP__LOG_LEVEL", "log_level"),
+            ("APP__WARP__BINARY", "warp.binary"),
+            ("APP__WARP__CONFIG", "warp.config"),
+            ("APP__WARP__TEAM_TOKEN", "warp.team_token"),
+            ("APP__WARP__STATE_DIR", "warp.state_dir"),
+            ("APP__WARP__TRANSPORT", "warp.transport"),
+            ("APP__WARP__PROBE_URL", "warp.probe_url"),
+        ];
+        for (env_key, field) in RAW_STRING_ENV_KEYS {
+            if let Ok(raw) = std::env::var(env_key) {
+                builder = builder.set_override(*field, Value::from(raw))?;
+            }
+        }
+
+        // Forward host lists accept a comma-separated string or a JSON array.
+        for (env_key, field) in [
+            ("APP__FORWARD__ALLOWED_HOSTS", "forward.allowed_hosts"),
+            ("APP__FORWARD__DENIED_HOSTS", "forward.denied_hosts"),
+        ] {
+            if let Ok(raw) = std::env::var(env_key) {
+                let list = parse_string_list_env(env_key, &raw)?;
+                let values: Vec<Value> = list.into_iter().map(Value::from).collect();
+                builder = builder.set_override(field, Value::from(values))?;
+            }
+        }
+
+        // app.json style `APP__SERVER__PORT=$PORT` / `${PORT}` substitution.
+        if let Ok(raw_port) = std::env::var("APP__SERVER__PORT") {
+            let trimmed = raw_port.trim();
+            if trimmed == "$PORT" || trimmed == "${PORT}" {
+                let port_value = std::env::var("PORT").map_err(|_| {
+                    config::ConfigError::Message(format!(
+                        "APP__SERVER__PORT is '{trimmed}' but the PORT environment variable is not set"
+                    ))
+                })?;
+                let port = port_value.trim().parse::<u16>().map_err(|_| {
+                    config::ConfigError::Message(format!(
+                        "APP__SERVER__PORT is '{trimmed}' but PORT='{port_value}' is not a valid port (0-65535)"
+                    ))
+                })?;
+                builder = builder.set_override("server.port", Value::from(port as i64))?;
+            }
+        }
 
         if let Ok(routes_json) = std::env::var("APP__PROXY__TRANSPORT_ROUTES") {
             match serde_json::from_str::<HashMap<String, ProxyRouteConfig>>(&routes_json) {
@@ -702,7 +1078,74 @@ impl Config {
         let config = builder.build()?;
         let mut config: Self = config.try_deserialize()?;
         config.server.path = normalize_server_path(&config.server.path)?;
+        config.warp.probe_interval = config.warp.probe_interval.max(1);
+        // WARP replaces every proxy setting with its own, so there is nothing
+        // of the operator's left to validate.
+        if !config.warp.enabled {
+            validate_proxy_config(&config.proxy)?;
+        }
         Ok(config)
+    }
+}
+
+fn parse_string_list_env(name: &str, raw: &str) -> Result<Vec<String>, config::ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let parsed: Vec<String> = serde_json::from_str(trimmed).map_err(|e| {
+            config::ConfigError::Message(format!(
+                "{name} must be a comma-separated list or a JSON array of strings: {e}"
+            ))
+        })?;
+        return Ok(parsed
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect());
+    }
+    Ok(trimmed
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// Resolve the effective tracing filter: an empty or whitespace-only RUST_LOG
+/// behaves as if it were unset and falls back to the configured log level.
+pub fn resolve_log_filter(rust_log: Option<&str>, fallback: &str) -> String {
+    match rust_log {
+        Some(value) if !value.trim().is_empty() => value.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Whether a configured password is missing/one of the public placeholder
+/// values that must never protect a live server.
+pub fn is_placeholder_password(password: &str) -> bool {
+    matches!(password, "changeme" | "your-password")
+}
+
+/// Generate a random alphanumeric startup password.
+pub fn generate_random_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// If the configured password is a placeholder (including the built-in
+/// default `changeme`), return a fresh random password to use for this run.
+/// An explicitly empty password means no-auth mode and returns `None`.
+pub fn startup_password_replacement(configured: &str) -> Option<String> {
+    if is_placeholder_password(configured) {
+        Some(generate_random_password())
+    } else {
+        None
     }
 }
 
@@ -731,7 +1174,7 @@ fn normalize_server_path(path: &str) -> Result<String, config::ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_server_path;
+    use super::{normalize_server_path, Config, WarpConfig};
 
     #[test]
     fn normalize_server_path_collapses_repeated_slashes() {
@@ -745,5 +1188,382 @@ mod tests {
     #[test]
     fn normalize_server_path_rejects_whitespace() {
         assert!(normalize_server_path(" /mediaflow ").is_err());
+    }
+
+    #[test]
+    fn warp_env_strings_load_verbatim_and_defaults_apply() {
+        const CHILD_MARKER: &str = "MEDIAFLOW_CONFIG_WARP_ENV_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "config::tests::warp_env_strings_load_verbatim_and_defaults_apply",
+                ])
+                .env(CHILD_MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "env child test failed");
+            return;
+        }
+        const KEYS: [&str; 12] = [
+            "CONFIG_PATH",
+            "APP__WARP__ENABLED",
+            "APP__WARP__BINARY",
+            "APP__WARP__PORT",
+            "APP__WARP__CONFIG",
+            "APP__WARP__TEAM_TOKEN",
+            "APP__WARP__STATE_DIR",
+            "APP__WARP__TRANSPORT",
+            "APP__WARP__STARTUP_WAIT",
+            "APP__WARP__PROBE_URL",
+            "APP__WARP__PROBE_INTERVAL",
+            "APP__PROXY__PROXY_URL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            KEYS.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for key in KEYS {
+            std::env::remove_var(key);
+        }
+
+        // Defaults
+        let cfg = Config::from_env().unwrap();
+        assert!(!cfg.warp.enabled);
+        assert_eq!(cfg.warp.binary, "usque");
+        assert_eq!(cfg.warp.port, 0);
+        assert!(cfg.warp.config.is_empty());
+        assert!(cfg.warp.team_token.is_empty());
+        assert!(cfg.warp.state_dir.is_empty());
+        assert_eq!(cfg.warp.transport, "auto");
+        assert_eq!(cfg.warp.startup_wait, 20);
+        assert_eq!(
+            cfg.warp.probe_url,
+            "https://www.cloudflare.com/cdn-cgi/trace"
+        );
+        assert_eq!(cfg.warp.probe_interval, 60);
+
+        // Raw JSON identity and all-digit token must stay strings.
+        let raw_json = r#"{"private_key":"12345","endpoint_v4":"162.159.192.1:2408","endpoint_pub_key":"pub","id":"7","access_token":"99999","ipv4":"172.16.0.2","ipv6":"fd01::2"}"#;
+        std::env::set_var("APP__WARP__CONFIG", raw_json);
+        std::env::set_var("APP__WARP__TEAM_TOKEN", "0012345");
+        std::env::set_var("APP__WARP__ENABLED", "true");
+        std::env::set_var("APP__WARP__PROBE_INTERVAL", "0");
+        let cfg = Config::from_env().unwrap();
+        assert!(cfg.warp.enabled);
+        assert_eq!(cfg.warp.config, raw_json);
+        assert_eq!(cfg.warp.team_token, "0012345");
+        assert_eq!(cfg.warp.probe_interval, 1);
+
+        // Purely numeric/padded-looking values remain exact strings.
+        std::env::set_var("APP__WARP__CONFIG", "1234");
+        std::env::set_var("APP__WARP__TEAM_TOKEN", "0007");
+        std::env::set_var("APP__WARP__TRANSPORT", "quic");
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.warp.config, "1234");
+        assert_eq!(cfg.warp.team_token, "0007");
+        assert_eq!(cfg.warp.transport, "quic");
+
+        for (key, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    #[test]
+    fn warp_debug_hides_secret_values() {
+        let cfg = WarpConfig {
+            config: "secret-config".to_string(),
+            team_token: "secret-token".to_string(),
+            ..WarpConfig::default()
+        };
+        let formatted = format!("{cfg:?}");
+        assert!(!formatted.contains("secret-config"));
+        assert!(!formatted.contains("secret-token"));
+        assert_eq!(formatted.matches("[set]").count(), 2);
+    }
+    #[test]
+    fn placeholder_passwords_are_replaced_but_explicit_empty_is_no_auth() {
+        for placeholder in ["changeme", "your-password"] {
+            let generated = super::startup_password_replacement(placeholder)
+                .expect("placeholder must be replaced");
+            assert_eq!(generated.len(), 32);
+            assert!(!super::is_placeholder_password(&generated));
+            assert_ne!(
+                generated,
+                super::startup_password_replacement(placeholder).unwrap()
+            );
+        }
+        assert!(super::startup_password_replacement("").is_none());
+        assert!(super::startup_password_replacement("my-own-secret").is_none());
+    }
+
+    #[test]
+    fn empty_rust_log_uses_fallback() {
+        assert_eq!(super::resolve_log_filter(Some(""), "info"), "info");
+        assert_eq!(super::resolve_log_filter(Some("   "), "info"), "info");
+        assert_eq!(super::resolve_log_filter(None, "info"), "info");
+        assert_eq!(super::resolve_log_filter(Some("debug"), "info"), "debug");
+    }
+
+    #[test]
+    fn transport_routes_most_specific_wins_and_is_deterministic() {
+        use super::{ProxyRouteConfig, ProxyRouter};
+        use std::collections::HashMap;
+
+        let cfg = |verify_ssl: bool, proxy_url: &str| ProxyRouteConfig {
+            proxy: true,
+            proxy_url: Some(proxy_url.to_string()),
+            verify_ssl,
+        };
+        let mut routes = HashMap::new();
+        routes.insert("all://*.example.com".to_string(), cfg(true, "http://wild"));
+        routes.insert(
+            "https://*.example.com".to_string(),
+            cfg(false, "http://httpswild"),
+        );
+        routes.insert(
+            "https://music.example.com".to_string(),
+            cfg(true, "http://exact"),
+        );
+        routes.insert(
+            "all://*.cdn.example.com".to_string(),
+            cfg(false, "http://longwild"),
+        );
+        routes.insert("*".to_string(), cfg(true, "http://fallback"));
+
+        let router = ProxyRouter::new(None, false, routes);
+        assert_eq!(
+            router
+                .get_proxy_config("https://music.example.com/a")
+                .unwrap()
+                .proxy_url
+                .as_deref(),
+            Some("http://exact")
+        );
+        assert_eq!(
+            router
+                .get_proxy_config("http://music.example.com/a")
+                .unwrap()
+                .proxy_url
+                .as_deref(),
+            Some("http://wild")
+        );
+        assert_eq!(
+            router
+                .get_proxy_config("https://video.cdn.example.com/a")
+                .unwrap()
+                .proxy_url
+                .as_deref(),
+            Some("http://longwild")
+        );
+        assert_eq!(
+            router
+                .get_proxy_config("https://video.example.com/a")
+                .unwrap()
+                .proxy_url
+                .as_deref(),
+            Some("http://httpswild")
+        );
+        assert_eq!(
+            router
+                .get_proxy_config("https://other.test/a")
+                .unwrap()
+                .proxy_url
+                .as_deref(),
+            Some("http://fallback")
+        );
+    }
+
+    #[test]
+    fn all_proxy_false_keeps_default_proxy_for_opted_in_routes_only() {
+        use super::{ProxyConfig, ProxyRouteConfig, ProxyRouter};
+        use std::collections::HashMap;
+        let mut routes = HashMap::new();
+        routes.insert(
+            "all://*.via-default.test".to_string(),
+            ProxyRouteConfig {
+                proxy: true,
+                proxy_url: None,
+                verify_ssl: true,
+            },
+        );
+        routes.insert(
+            "all://direct.test".to_string(),
+            ProxyRouteConfig {
+                proxy: false,
+                proxy_url: None,
+                verify_ssl: true,
+            },
+        );
+        let router = ProxyRouter::new(Some("http://proxy.test:8080".to_string()), false, routes);
+        assert!(router.get_proxy_config("https://ordinary.test/x").is_none());
+        let via = router
+            .get_proxy_config("https://cdn.via-default.test/x")
+            .unwrap();
+        assert!(via.proxy);
+        assert_eq!(via.proxy_url.as_deref(), Some("http://proxy.test:8080"));
+        let direct = router.get_proxy_config("https://direct.test/x").unwrap();
+        assert!(!direct.proxy);
+        assert_eq!(direct.proxy_url, None);
+
+        // But Config::from_env validates routes that opt in with no URL.
+        let bad = ProxyConfig {
+            connect_timeout: 30,
+            buffer_size: 1,
+            follow_redirects: true,
+            proxy_url: None,
+            all_proxy: false,
+            transport_routes: {
+                let mut m = std::collections::HashMap::new();
+                m.insert(
+                    "all://broken.test".to_string(),
+                    ProxyRouteConfig {
+                        proxy: true,
+                        proxy_url: None,
+                        verify_ssl: true,
+                    },
+                );
+                m
+            },
+            request_timeout_factor: 8,
+            max_concurrent_per_host: 10,
+            pool_idle_timeout: 90,
+            pool_max_idle_per_host: 100,
+            body_read_timeout: 60,
+        };
+        let mut set = bad.clone();
+        set.proxy_url = Some("http://proxy.test:8080".to_string());
+        assert!(!super::proxy_url_is_unused(&set), "a route uses it");
+        set.transport_routes.clear();
+        assert!(super::proxy_url_is_unused(&set));
+        set.all_proxy = true;
+        assert!(!super::proxy_url_is_unused(&set));
+
+        let err = super::validate_proxy_config(&bad)
+            .expect_err("broken route must be rejected")
+            .to_string();
+        assert!(err.contains("all://broken.test"), "{err}");
+    }
+
+    #[test]
+    fn env_strings_are_verbatim_lists_parse_and_port_substitutes() {
+        const CHILD_MARKER: &str = "MEDIAFLOW_CONFIG_ENV_A6_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "config::tests::env_strings_are_verbatim_lists_parse_and_port_substitutes",
+                ])
+                .env(CHILD_MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "env child test failed");
+            return;
+        }
+        for (k, _) in std::env::vars() {
+            if k.starts_with("APP__") || k == "CONFIG_PATH" || k == "PORT" {
+                std::env::remove_var(k);
+            }
+        }
+        std::env::set_var("APP__AUTH__API_PASSWORD", "00123");
+        std::env::set_var("APP__ACESTREAM__HOST", "true");
+        std::env::set_var("APP__EXTRACTOR__BYPARR_URL", "true");
+        std::env::set_var("APP__FORWARD__ALLOWED_HOSTS", "a.test, b.test");
+        std::env::set_var("APP__SERVER__PORT", "${PORT}");
+        std::env::set_var("PORT", "9123");
+
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.auth.api_password, "00123");
+        assert_eq!(cfg.acestream.host, "true");
+        assert_eq!(cfg.extractor.byparr_url.as_deref(), Some("true"));
+        assert_eq!(cfg.forward.allowed_hosts, vec!["a.test", "b.test"]);
+        assert_eq!(cfg.server.port, 9123);
+
+        std::env::set_var("APP__FORWARD__ALLOWED_HOSTS", r#"["x.test","y.test"]"#);
+        std::env::set_var("APP__SERVER__PORT", "$PORT");
+        std::env::set_var("PORT", "9124");
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.forward.allowed_hosts, vec!["x.test", "y.test"]);
+        assert_eq!(cfg.server.port, 9124);
+
+        // WARP supplies the proxy for every route, so a route without one of
+        // its own is only an error when WARP is off.
+        std::env::set_var(
+            "APP__PROXY__TRANSPORT_ROUTES",
+            r#"{"all://a.test":{"proxy":true}}"#,
+        );
+        assert!(Config::from_env().is_err());
+        std::env::set_var("APP__WARP__ENABLED", "true");
+        Config::from_env().unwrap();
+        std::env::remove_var("APP__WARP__ENABLED");
+        std::env::remove_var("APP__PROXY__TRANSPORT_ROUTES");
+
+        // Explicit empty password is preserved as no-auth marker.
+        std::env::set_var("APP__AUTH__API_PASSWORD", "");
+        let cfg = Config::from_env().unwrap();
+        assert_eq!(cfg.auth.api_password, "");
+
+        // Missing or invalid PORT is a clear startup error.
+        std::env::remove_var("PORT");
+        let err = Config::from_env().unwrap_err().to_string();
+        assert!(err.contains("PORT"), "{err}");
+        std::env::set_var("PORT", "not-a-port");
+        let err = Config::from_env().unwrap_err().to_string();
+        assert!(err.contains("not a valid port"), "{err}");
+    }
+
+    #[test]
+    fn transport_route_with_a_path_beats_the_bare_host() {
+        use super::{ProxyRouteConfig, ProxyRouter};
+        let route = |verify_ssl| ProxyRouteConfig {
+            proxy: false,
+            proxy_url: None,
+            verify_ssl,
+        };
+        let routes = std::collections::HashMap::from([
+            ("all://example.com".to_string(), route(true)),
+            ("all://example.com/live".to_string(), route(false)),
+        ]);
+        let router = ProxyRouter::new(None, false, routes);
+        let get = |url| router.get_proxy_config(url).unwrap().verify_ssl;
+        assert!(!get("https://example.com/live/1.ts"));
+        assert!(get("https://example.com/vod/1.ts"));
+    }
+
+    #[test]
+    fn unusable_proxy_urls_are_startup_errors() {
+        let mut proxy = super::ProxyConfig {
+            connect_timeout: 30,
+            buffer_size: 1,
+            follow_redirects: true,
+            proxy_url: Some("not a proxy url".to_string()),
+            all_proxy: true,
+            transport_routes: Default::default(),
+            request_timeout_factor: 8,
+            max_concurrent_per_host: 10,
+            pool_idle_timeout: 90,
+            pool_max_idle_per_host: 100,
+            body_read_timeout: 60,
+        };
+        assert!(super::validate_proxy_config(&proxy).is_err());
+        proxy.proxy_url = Some("socks5h://127.0.0.1:1080".to_string());
+        assert!(super::validate_proxy_config(&proxy).is_ok());
+        proxy.transport_routes.insert(
+            "all://a.test".to_string(),
+            super::ProxyRouteConfig {
+                proxy: true,
+                proxy_url: Some("not a proxy url".to_string()),
+                verify_ssl: true,
+            },
+        );
+        let error = super::validate_proxy_config(&proxy)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("all://a.test"), "{error}");
     }
 }

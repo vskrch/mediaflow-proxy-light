@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 use crate::extractor::packed::unpack_packed_js;
 
@@ -14,7 +15,9 @@ fn iframe_re() -> &'static Regex {
 }
 fn packed_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"eval\(function\(p,a,c,k,e,[dr]\).*?\}\(.*?\)\)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?s)eval\(function\(p,a,c,k,e,[dr]\).*?\.split\('\|'\).*?\)\)").unwrap()
+    })
 }
 fn src_m3u8_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -29,7 +32,14 @@ pub struct SportsonlineExtractor(pub BaseExtractor);
 
 impl SportsonlineExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -50,25 +60,17 @@ impl Extractor for SportsonlineExtractor {
         let iframe_url = iframe_re()
             .captures(&html)
             .and_then(|c| c.get(1))
-            .map(|m| {
-                let src = m.as_str();
-                if src.starts_with("http") {
-                    src.to_string()
-                } else {
-                    let origin = final_url.split('/').take(3).collect::<Vec<_>>().join("/");
-                    format!("{origin}{src}")
-                }
-            })
+            .map(|m| resolve_against(&final_url, m.as_str()))
             .ok_or_else(|| ExtractorError::extract("Sportsonline: iframe not found"))?;
 
-        let origin = final_url.split('/').take(3).collect::<Vec<_>>().join("/");
-        let iframe_origin = iframe_url.split('/').take(3).collect::<Vec<_>>().join("/");
+        let origin = url_origin(&final_url);
+        let iframe_origin = url_origin(&iframe_url);
 
         let mut h = HashMap::new();
         h.insert("referer".to_string(), format!("{origin}/"));
         h.insert("origin".to_string(), origin.clone());
 
-        let (iframe_html, _) = self.0.get_text(&iframe_url, Some(h)).await?;
+        let (iframe_html, iframe_final_url) = self.0.get_text(&iframe_url, Some(h)).await?;
 
         // Find packed eval blocks.
         let packed_blocks: Vec<&str> = packed_re()
@@ -90,17 +92,43 @@ impl Extractor for SportsonlineExtractor {
             .captures(&unpacked)
             .and_then(|c| c.get(1))
             .or_else(|| generic_m3u8_re().captures(&unpacked).and_then(|c| c.get(1)))
-            .map(|m| m.as_str().to_string())
+            .map(|m| resolve_against(&iframe_final_url, m.as_str()))
             .ok_or_else(|| ExtractorError::extract("Sportsonline: m3u8 URL not found"))?;
 
-        let mut headers = self.0.base_headers.clone();
-        headers.insert("referer".to_string(), format!("{iframe_origin}/"));
-        headers.insert("origin".to_string(), iframe_origin);
+        let referer = format!("{iframe_origin}/");
+        let headers = self.0.headers_with_defaults(&[
+            ("referer", referer.as_str()),
+            ("origin", iframe_origin.as_str()),
+        ]);
 
         Ok(ExtractorResult {
             destination_url: m3u8_url,
             request_headers: headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })
+    }
+}
+
+fn url_origin(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| match u.port() {
+            Some(port) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or(""), port),
+            None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
+        })
+        .unwrap_or_else(|| url.split('/').take(3).collect::<Vec<_>>().join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e9_sportsonline_packed_regex_handles_nested_calls() {
+        let html = "eval(function(p,a,c,k,e,d){return p}('x=f(g(1));file:\"0.m3u8\"',62,1,'0'.split('|'),0,{}))";
+        let matched = packed_re().find(html).expect("packed block").as_str();
+        assert!(matched.ends_with("))"), "truncated: {matched}");
+        let unpacked = unpack_packed_js(matched).expect("unpack");
+        assert!(unpacked.contains("f(g(1))"), "{unpacked}");
     }
 }

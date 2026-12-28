@@ -24,8 +24,8 @@ Measured against the reference Python proxy on Apple Silicon with nginx upstream
 - **HLS (M3U8)** manifest and segment proxying with real-time rewriting
 - **MPEG-DASH (MPD)** — manifest processing, DASH-to-HLS conversion, ClearKey DRM decryption
 - **Generic HTTP(S) stream** proxy with range-request (seeking) support
-- Smart pre-buffering for HLS and DASH streams
-- On-the-fly **transcoding** to browser-compatible fMP4 (H.264 + AAC) via FFmpeg, with GPU acceleration support
+- Pre-buffering for HLS streams
+- Optional **transcoding** to fMP4 (H.264 + AAC) via FFmpeg (build with `--features transcode`)
 
 ### EPG Proxy
 - **XMLTV/EPG pass-through** — fetch and cache program guide data from any upstream source
@@ -40,7 +40,7 @@ Measured against the reference Python proxy on Apple Silicon with nginx upstream
 - **Acestream P2P proxy** — HLS manifest or MPEG-TS output, stream multiplexing, session management
 - **Telegram MTProto proxy** — high-speed parallel chunk downloads with full seeking support
 
-### Video Extractors (24 hosts)
+### Video Extractors (25 hosts)
 Extract direct stream URLs from video hosting services via `/extractor/video?host=<name>&d=<url>`.
 
 Host names are **case-insensitive**.
@@ -55,6 +55,7 @@ Host names are **case-insensitive**.
 | `filemoon` | `streamtape` | `vidoza` |
 | `gupload` | `streamwish` | `vixcloud` |
 | `livetv` | `supervideo` | `voe` |
+| `streamhg` | | |
 
 ### Proxy & Routing
 - Domain/protocol/wildcard-based routing rules
@@ -68,9 +69,9 @@ Host names are **case-insensitive**.
 - URL expiration and IP-based access control
 
 ### Other
-- M3U playlist builder (`/playlist/builder`)
+- M3U playlist builder (`/playlist/playlist`, form at `/playlist_builder.html`)
 - Built-in speedtest (`/speedtest`)
-- Prometheus-style metrics (`/metrics`)
+- JSON request metrics (`/metrics`)
 - Web UI with URL generator, playlist builder, and EPG proxy configurator
 
 ---
@@ -94,7 +95,7 @@ docker run -d \
   -p 8888:8888 \
   -e APP__SERVER__HOST=0.0.0.0 \
   -e APP__SERVER__PORT=8888 \
-  -e APP__AUTH__API_PASSWORD=your-secure-password \
+  -e APP__AUTH__API_PASSWORD=choose-a-long-secret \
   ghcr.io/mhdzumair/mediaflow-proxy-light:latest
 ```
 
@@ -117,8 +118,10 @@ Configuration is loaded from (in priority order): environment variables → TOML
 
 ### Minimal setup
 
+Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead.
+
 ```bash
-APP__AUTH__API_PASSWORD=your-secure-password mediaflow-proxy-light
+APP__AUTH__API_PASSWORD=choose-a-long-secret mediaflow-proxy-light
 ```
 
 ### Full environment variable reference
@@ -130,13 +133,13 @@ APP__SERVER__PORT=8888
 APP__SERVER__WORKERS=4
 
 # Auth
-APP__AUTH__API_PASSWORD=your-secure-password
+APP__AUTH__API_PASSWORD=choose-a-long-secret
 
 # Proxy / routing — core
 APP__PROXY__CONNECT_TIMEOUT=30
 APP__PROXY__BUFFER_SIZE=262144
 APP__PROXY__FOLLOW_REDIRECTS=true
-APP__PROXY__PROXY_URL="socks5://user:pass@proxy:1080"   # optional global proxy
+APP__PROXY__PROXY_URL="socks5://user:pass@proxy:1080"   # used by ALL_PROXY and by routes with "proxy": true
 APP__PROXY__ALL_PROXY=false                              # proxy all traffic by default
 
 # Proxy / routing — upstream tunables (defaults shown; see docs/benchmark.md)
@@ -168,10 +171,6 @@ APP__DRM__KEY_CACHE_TTL=3600
 # EPG proxy
 APP__EPG__CACHE_TTL=3600        # seconds; 0 disables caching
 
-# Redis (optional — falls back to in-process cache)
-APP__REDIS__URL=redis://localhost:6379
-APP__REDIS__CACHE_NAMESPACE=mfpl
-
 # Logging
 APP__LOG_LEVEL=info
 ```
@@ -200,7 +199,7 @@ CONFIG_PATH=/path/to/config.toml mediaflow-proxy-light
 | `GET/HEAD` | `/proxy/mpd/manifest.m3u8` | DASH → HLS manifest |
 | `GET/HEAD` | `/proxy/mpd/playlist.m3u8` | DASH → HLS playlist (per profile) |
 | `GET/HEAD` | `/proxy/mpd/segment.mp4` | DASH segment (fMP4) |
-| `GET/HEAD` | `/proxy/mpd/segment.ts` | DASH segment (MPEG-TS remux) |
+| `GET/HEAD` | `/proxy/mpd/segment.ts` | Same fMP4 segment (MPEG-TS remux is not supported) |
 | `GET/HEAD` | `/proxy/mpd/init.mp4` | DASH init segment |
 
 ### EPG proxy
@@ -265,7 +264,8 @@ CONFIG_PATH=/path/to/config.toml mediaflow-proxy-light
 | `GET` | `/base64/check` | Check if a string is base64-encoded |
 | `GET` | `/health` | Health check (unauthenticated) |
 | `GET` | `/metrics` | Request metrics — **requires `?api_password=…`** (same credential as other endpoints) |
-| `GET` | `/playlist/builder` | M3U playlist builder |
+| `GET` | `/playlist/builder?url=<m3u>` | Proxy one M3U playlist |
+| `GET` | `/playlist/playlist?d=[sort:][no_proxy:]<url>;<url>` | Merge playlists ([syntax](docs/usage/overview.md#playlist-builder)) |
 | `GET` | `/speedtest` | Speed test UI |
 
 ---
@@ -321,9 +321,9 @@ Published measurements and the reqwest-vs-Go analysis:
 
 ### Prerequisites
 
-- Rust 1.84+
+- A recent stable Rust toolchain (the Dockerfile uses 1.95)
 - For Windows: MinGW-w64
-- For SSL: OpenSSL development libraries
+- For the `extractors` feature (default): cmake, ninja, perl, Go and libclang (BoringSSL build)
 
 ### Build
 

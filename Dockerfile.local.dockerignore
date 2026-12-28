@@ -1,0 +1,5 @@
+# Only what Dockerfile.local copies. The root .dockerignore excludes target/.
+**
+!config-example.toml
+!target/release/mediaflow-proxy-light
+!target/*/release/mediaflow-proxy-light

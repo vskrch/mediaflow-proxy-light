@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 
 fn decode_payload_re() -> &'static Regex {
@@ -17,7 +18,14 @@ pub struct GuploadExtractor(pub BaseExtractor);
 
 impl GuploadExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -42,7 +50,7 @@ impl Extractor for GuploadExtractor {
         headers.insert("referer".to_string(), "https://gupload.xyz/".to_string());
         headers.insert("origin".to_string(), "https://gupload.xyz".to_string());
 
-        let (html, _) = self.0.get_text(url, Some(headers.clone())).await?;
+        let (html, final_url) = self.0.get_text(url, Some(headers.clone())).await?;
 
         let encoded = decode_payload_re()
             .captures(&html)
@@ -68,8 +76,15 @@ impl Extractor for GuploadExtractor {
             .to_string();
 
         Ok(ExtractorResult {
-            destination_url: hls_url,
-            request_headers: headers,
+            destination_url: resolve_against(&final_url, &hls_url),
+            request_headers: self.0.headers_with_defaults(&[
+                (
+                    "user-agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144 Safari/537.36",
+                ),
+                ("referer", "https://gupload.xyz/"),
+                ("origin", "https://gupload.xyz"),
+            ]),
             mediaflow_endpoint: "hls_manifest_proxy",
         })
     }

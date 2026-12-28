@@ -1,0 +1,31 @@
+# Adds HTTPS in front of docker-compose.yml, for a server with a public IP:
+#
+# Put these in .env next to API_PASSWORD, then run `docker compose up -d --build`:
+#
+#   DOMAIN=proxy.example.com
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
+#
+# DOMAIN must point at this server, with TCP ports 80 and 443 open.
+# Caddy gets and renews the certificate by itself.
+services:
+  mediaflow:
+    # Only reachable through Caddy.
+    ports: !reset []
+    logging: &logging
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to mediaflow:8888
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+    logging: *logging
+    restart: unless-stopped
+
+volumes:
+  caddy:

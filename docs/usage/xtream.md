@@ -11,25 +11,23 @@ MediaFlow Proxy Light includes a stateless Xtream Codes (XC) API proxy. Configur
 | `/get.php` | M3U playlist export |
 | `/<username>/<password>/<stream_id>.<ext>` | Short stream URL |
 
-## Parameters (player_api.php)
-
-Standard XC API parameters, plus:
-
-| Parameter | Description |
-|---|---|
-| `username` | Your XC provider username |
-| `password` | Your XC provider password |
-| `action` | XC API action (e.g. `get_live_streams`, `get_vod_streams`) |
-
 ## Proxy setup
 
-In your IPTV player (TiviMate, IPTV Smarters, Perfect Player, etc.):
+The provider's address is part of the username, so the server needs no provider setting.
+
+The username is the URL-safe base64 (no padding) of `<provider_url>:<xc_username>:<api_password>`. Leave out `:<api_password>` only if authentication is off. The password is your provider password, passed through unchanged.
+
+```bash
+printf '%s' 'http://provider.example:8080:alice:choose-a-long-secret' | base64 | tr '+/' '-_' | tr -d '=\n'
+```
+
+In your IPTV player (TiviMate, IPTV Smarters, etc.):
 
 1. **Server URL**: `http://<proxy-host>:8888`
-2. **Username**: your XC provider username
-3. **Password**: your XC provider password
+2. **Username**: the encoded value
+3. **Password**: your provider password
 
-The proxy transparently forwards all XC API calls to the upstream provider and rewrites stream URLs so video playback flows through the proxy.
+The **Xtream** tab of the URL generator builds these values. Other parameters such as `action` are forwarded to the provider.
 
 ## Supported content types
 
@@ -45,4 +43,3 @@ The proxy transparently forwards all XC API calls to the upstream provider and r
 
 - The proxy is **stateless** — it does not store any XC credentials or session data.
 - All stream URLs in the XC API response are rewritten to point at the proxy.
-- The upstream provider URL must be configured in the proxy settings.

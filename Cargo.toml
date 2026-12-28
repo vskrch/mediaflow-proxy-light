@@ -51,7 +51,7 @@ extractors = ["dep:rquest", "dep:rquest-util", "dep:scraper"]
 base64-url = []
 web-ui = ["dep:rust-embed", "dep:mime_guess"]
 redis = ["dep:deadpool-redis", "dep:redis"]
-telegram = ["dep:grammers-client", "dep:grammers-tl-types"]
+telegram = ["dep:grammers-client", "grammers-client/proxy", "dep:grammers-tl-types"]
 acestream = []
 transcode = []
 ffi = []    # iOS C FFI bridge (used when building xcframework)
@@ -170,7 +170,6 @@ time = "0.3"
 # ---------------------------------------------------------------------------
 
 # M3U8 parsing (Phase 1)
-m3u8-rs = "6"
 
 # XML parsing for DASH/MPD (Phase 2)
 quick-xml = { version = "0.37", features = ["serialize"] }

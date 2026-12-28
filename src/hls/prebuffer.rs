@@ -1,24 +1,46 @@
 /// HLS segment pre-buffer.
 ///
 /// When a client fetches a playlist, the pre-buffer background-fetches the next
-/// N segments so they are warm in the local cache when the player requests them.
+/// N segments after the one being played so they are warm in the local cache
+/// when the player requests them.
 ///
 /// Design:
-/// - One `PlaylistPrefetcher` per unique playlist URL (shared across clients).
-/// - All prefetchers are held in a `DashMap`; inactive ones are evicted after
-///   a configurable timeout.
-/// - Priority queue: the segment the player just requested jumps to the front.
-use std::collections::{HashMap, VecDeque};
+/// - One `PlaylistPrefetcher` per unique playlist URL (shared across clients)
+///   with an eager, byte-bounded segment cache and a shared in-flight map so a
+///   segment is fetched from upstream only once even when a player asks for it
+///   while it is being prefetched.
+/// - All upstream requests go through the shared `StreamManager` (proxy,
+///   routes, verify_ssl, User-Agent and per-host limiter).
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
-use futures::future::join_all;
-use tokio::sync::{Mutex, Notify};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt};
+use moka::future::Cache;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use std::str::FromStr;
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
-use crate::cache::local::LocalCache;
+#[cfg(test)]
+use crate::config::ProxyConfig;
+use crate::error::AppError;
+use crate::proxy::stream::StreamManager;
+
+/// Total byte budget for cached HLS segment bodies.
+pub const MAX_TOTAL_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Segments larger than this are never cached.
+pub const MAX_CACHED_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes that unfinished prefetches may hold together. A prefetch that would
+/// exceed it is dropped, and the player's own request fetches the segment.
+const MAX_IN_FLIGHT_BYTES: usize = 128 * 1024 * 1024;
+const SEGMENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a player waits for an unfinished prefetch before its own request
+/// streams the segment. Players give up after about 10 s without a byte.
+const IN_FLIGHT_WAIT: Duration = Duration::from_secs(7);
 
 /// Configuration for the global HLS pre-buffer pool.
 #[derive(Debug, Clone)]
@@ -44,59 +66,146 @@ impl Default for PrebufferConfig {
     }
 }
 
-/// A single prefetcher instance for one playlist URL.
+/// A cached segment body plus its upstream content type.
+#[derive(Clone, Debug)]
+pub struct CachedSegment {
+    pub bytes: Bytes,
+    pub content_type: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct SegmentCache {
+    inner: Cache<String, CachedSegment>,
+}
+
+impl SegmentCache {
+    fn new() -> Self {
+        let inner = Cache::builder()
+            .max_capacity(MAX_TOTAL_CACHE_BYTES)
+            .weigher(|_key: &String, value: &CachedSegment| -> u32 {
+                value.bytes.len().min(u32::MAX as usize) as u32
+            })
+            .build();
+        Self { inner }
+    }
+
+    async fn get(&self, key: &str) -> Option<CachedSegment> {
+        let segment = self.inner.get(key).await?;
+        if Instant::now() < segment.expires_at {
+            Some(segment)
+        } else {
+            self.inner.remove(key).await;
+            None
+        }
+    }
+
+    async fn set(&self, key: String, mut segment: CachedSegment, ttl: Duration) {
+        if ttl.is_zero() || segment.bytes.len() > MAX_CACHED_SEGMENT_BYTES {
+            return;
+        }
+        segment.expires_at = Instant::now().checked_add(ttl).unwrap_or_else(Instant::now);
+        self.inner.insert(key, segment).await;
+        // Evict now; left alone, the cache overshoots its bound for a while.
+        self.inner.run_pending_tasks().await;
+    }
+}
+
+type PrefetchResult = Result<CachedSegment, ()>;
+type BoxFetch = BoxFuture<'static, PrefetchResult>;
+type SharedFetch = Shared<BoxFetch>;
+
+/// A single prefetcher instance for one playlist URL and set of headers.
 struct PlaylistPrefetcher {
-    /// Ordered segment queue and headers, updated atomically per playlist refresh.
+    /// Ordered playlist segment list and headers, updated per playlist refresh.
     state: Mutex<PrefetcherState>,
-    /// Signals that a new URL was pushed to the queue.
-    wake: Notify,
     /// Updated each time the player actively fetches a segment.
     last_active: Mutex<Instant>,
-    /// Shared segment cache.
-    cache: LocalCache,
 }
 
 struct PrefetcherState {
-    queue: VecDeque<String>,
+    urls: Vec<String>,
     headers: HashMap<String, String>,
+    live_window: Option<Duration>,
+    current_url: Option<String>,
+}
+
+struct PrefetchWindow {
+    urls: Vec<String>,
+    headers: HashMap<String, String>,
+    live_window: Option<Duration>,
 }
 
 impl PlaylistPrefetcher {
-    fn new(urls: Vec<String>, headers: HashMap<String, String>, cache: LocalCache) -> Arc<Self> {
+    fn new(
+        urls: Vec<String>,
+        headers: HashMap<String, String>,
+        live_window: Option<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(PrefetcherState {
-                queue: VecDeque::from(urls),
+                urls,
                 headers,
+                live_window,
+                current_url: None,
             }),
-            wake: Notify::new(),
             last_active: Mutex::new(Instant::now()),
-            cache,
         })
     }
 
-    async fn update(&self, urls: Vec<String>, headers: HashMap<String, String>) {
-        let mut state = self.state.lock().await;
-        state.queue.clear();
-        state.queue.extend(urls);
-        state.headers = headers;
-        drop(state);
-
+    async fn update(
+        &self,
+        urls: Vec<String>,
+        headers: HashMap<String, String>,
+        live_window: Option<Duration>,
+    ) {
+        {
+            let mut state = self.state.lock().await;
+            state.urls = urls;
+            state.headers = headers;
+            state.live_window = live_window;
+        }
         *self.last_active.lock().await = Instant::now();
-        self.wake.notify_one();
     }
 
-    /// Promote `url` to the front of the queue (player requested this segment).
-    async fn prioritize(&self, url: &str) {
-        let mut state = self.state.lock().await;
-        if let Some(pos) = state.queue.iter().position(|u| u == url) {
-            let item = state.queue.remove(pos).unwrap();
-            state.queue.push_front(item);
-        } else {
-            state.queue.push_front(url.to_string());
-        }
+    async fn prefetch_window(&self, ahead: usize) -> PrefetchWindow {
+        let state = self.state.lock().await;
+        let urls = compute_prefetch_targets(&state, ahead);
+        let window = PrefetchWindow {
+            urls,
+            headers: state.headers.clone(),
+            live_window: state.live_window,
+        };
         drop(state);
-        self.wake.notify_one();
+        window
+    }
+
+    async fn prefetch_window_after_request(
+        &self,
+        segment_url: &str,
+        ahead: usize,
+    ) -> PrefetchWindow {
+        let window = {
+            let mut state = self.state.lock().await;
+            state.current_url = Some(segment_url.to_string());
+            let urls = match state.urls.iter().position(|u| u == segment_url) {
+                Some(idx) if ahead > 0 => state
+                    .urls
+                    .iter()
+                    .skip(idx + 1)
+                    .take(ahead)
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            PrefetchWindow {
+                urls,
+                headers: state.headers.clone(),
+                live_window: state.live_window,
+            }
+        };
         *self.last_active.lock().await = Instant::now();
+        window
     }
 
     async fn is_idle(&self, timeout_duration: Duration) -> bool {
@@ -104,29 +213,9 @@ impl PlaylistPrefetcher {
         last.elapsed() >= timeout_duration
     }
 
-    async fn pop_batch_with_headers(
-        &self,
-        max_items: usize,
-    ) -> (Vec<String>, HashMap<String, String>) {
-        if max_items == 0 {
-            return (Vec::new(), HashMap::new());
-        }
-
-        let mut state = self.state.lock().await;
-        let mut batch = Vec::with_capacity(max_items.min(state.queue.len()));
-        for _ in 0..max_items {
-            let Some(url) = state.queue.pop_front() else {
-                break;
-            };
-            batch.push(url);
-        }
-        let headers = state.headers.clone();
-        (batch, headers)
-    }
-
     #[cfg(test)]
     async fn queue_snapshot(&self) -> Vec<String> {
-        self.state.lock().await.queue.iter().cloned().collect()
+        self.state.lock().await.urls.clone()
     }
 
     async fn headers_snapshot(&self) -> HashMap<String, String> {
@@ -134,33 +223,72 @@ impl PlaylistPrefetcher {
     }
 }
 
+fn compute_prefetch_targets(state: &PrefetcherState, ahead: usize) -> Vec<String> {
+    if ahead == 0 || state.urls.is_empty() {
+        return Vec::new();
+    }
+    let start = match state.current_url.as_deref() {
+        Some(current) => match state.urls.iter().position(|u| u == current) {
+            Some(idx) => idx + 1,
+            None if state.live_window.is_some() => state.urls.len().saturating_sub(ahead),
+            None => 0,
+        },
+        // Players join a live stream near its end.
+        None if state.live_window.is_some() => state.urls.len().saturating_sub(ahead),
+        None => 0,
+    };
+    state.urls.iter().skip(start).take(ahead).cloned().collect()
+}
+
 /// Global pool of playlist prefetchers.
 pub struct HlsPrebuffer {
     prefetchers: Arc<DashMap<String, Arc<PlaylistPrefetcher>>>,
     config: PrebufferConfig,
-    /// Shared segment cache (same instance used by the segment handler).
-    cache: LocalCache,
-    /// HTTP client for prefetching.
-    client: reqwest::Client,
+    /// Shared byte-bounded segment cache (same instance used by the handler).
+    cache: SegmentCache,
+    /// Shared in-flight downloads keyed by cache key.
+    in_flight: Arc<DashMap<String, SharedFetch>>,
+    /// One permit per byte an unfinished prefetch may hold.
+    in_flight_bytes: Arc<Semaphore>,
+    /// Shared streaming client.
+    stream_manager: StreamManager,
     #[cfg(test)]
     worker_starts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg(test)]
+fn default_proxy_config() -> ProxyConfig {
+    ProxyConfig {
+        connect_timeout: 5,
+        buffer_size: 8192,
+        follow_redirects: true,
+        proxy_url: None,
+        all_proxy: false,
+        transport_routes: HashMap::new(),
+        request_timeout_factor: 8,
+        max_concurrent_per_host: 10,
+        pool_idle_timeout: 90,
+        pool_max_idle_per_host: 100,
+        body_read_timeout: 60,
+    }
+}
+
 impl HlsPrebuffer {
+    /// Construct with a private default `StreamManager`.
+    #[cfg(test)]
     pub fn new(config: PrebufferConfig) -> Self {
-        let cache = LocalCache::new(
-            config.max_prefetchers as u64 * config.segments_ahead as u64 * 4,
-            config.segment_cache_ttl,
-        );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to build reqwest client for HLS prebuffer");
+        Self::new_with_stream_manager(config, StreamManager::new(default_proxy_config()))
+    }
+
+    /// Construct using the process-wide shared `StreamManager`.
+    pub fn new_with_stream_manager(config: PrebufferConfig, stream_manager: StreamManager) -> Self {
         Self {
             prefetchers: Arc::new(DashMap::new()),
             config,
-            cache,
-            client,
+            cache: SegmentCache::new(),
+            in_flight: Arc::new(DashMap::new()),
+            in_flight_bytes: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BYTES)),
+            stream_manager,
             #[cfg(test)]
             worker_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -173,75 +301,177 @@ impl HlsPrebuffer {
         segment_urls: Vec<String>,
         headers: HashMap<String, String>,
     ) {
-        let playlist_key = playlist_url.to_string();
-        let prefetcher = match self.prefetchers.entry(playlist_key.clone()) {
+        self.register_playlist_with_meta(playlist_url, segment_urls, headers, None)
+            .await;
+    }
+
+    /// Register or update a playlist with an optional live window duration.
+    pub async fn register_playlist_with_meta(
+        &self,
+        playlist_url: &str,
+        segment_urls: Vec<String>,
+        headers: HashMap<String, String>,
+        live_window: Option<Duration>,
+    ) {
+        if self.config.max_prefetchers == 0 {
+            return;
+        }
+        let live_window = live_window.filter(|d| !d.is_zero());
+        // Viewers with other credentials get a prefetcher of their own.
+        let playlist_key = segment_cache_key(playlist_url, &headers);
+        let existing = self
+            .prefetchers
+            .get(&playlist_key)
+            .map(|entry| entry.value().clone());
+        if let Some(prefetcher) = existing {
+            prefetcher.update(segment_urls, headers, live_window).await;
+            self.schedule_window(&prefetcher).await;
+            return;
+        }
+
+        if self.prefetchers.len() >= self.config.max_prefetchers {
+            return;
+        }
+
+        let prefetcher =
+            PlaylistPrefetcher::new(segment_urls.clone(), headers.clone(), live_window);
+        let mut is_new = false;
+        let mut raced: Option<Arc<PlaylistPrefetcher>> = None;
+        match self.prefetchers.entry(playlist_key.clone()) {
             Entry::Occupied(entry) => {
-                let prefetcher = entry.get().clone();
-                prefetcher.update(segment_urls, headers).await;
-                return;
+                raced = Some(entry.get().clone());
             }
             Entry::Vacant(entry) => {
-                let prefetcher = PlaylistPrefetcher::new(segment_urls, headers, self.cache.clone());
                 entry.insert(prefetcher.clone());
-                prefetcher
+                is_new = true;
             }
-        };
+        }
 
-        let cache = self.cache.clone();
-        let client = self.client.clone();
-        let ahead = self.config.segments_ahead;
+        if let Some(existing) = raced {
+            existing.update(segment_urls, headers, live_window).await;
+            self.schedule_window(&existing).await;
+            return;
+        }
+        if !is_new {
+            return;
+        }
+        // Concurrent registrations may all have passed the length check above.
+        if self.prefetchers.len() > self.config.max_prefetchers {
+            self.prefetchers.remove(&playlist_key);
+            return;
+        }
+
         let inactivity = self.config.inactivity_timeout;
         let prefetchers = self.prefetchers.clone();
+        let reaper = prefetcher.clone();
         #[cfg(test)]
         self.worker_starts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         tokio::spawn(async move {
+            let interval = inactivity
+                .min(Duration::from_secs(1))
+                .max(Duration::from_millis(20));
             loop {
-                // Evict if idle
-                if prefetcher.is_idle(inactivity).await {
+                tokio::time::sleep(interval).await;
+                if reaper.is_idle(inactivity).await {
                     prefetchers.remove(&playlist_key);
                     break;
                 }
-
-                let (urls_to_fetch, headers) = prefetcher.pop_batch_with_headers(ahead).await;
-                let headers = Arc::new(headers);
-
-                if !urls_to_fetch.is_empty() {
-                    let mut fetches = Vec::with_capacity(urls_to_fetch.len());
-                    for url in urls_to_fetch {
-                        let cache_key = segment_cache_key(&url, headers.as_ref());
-                        if cache.get(&cache_key).await.is_some() {
-                            continue;
-                        }
-                        fetches.push(fetch_segment(
-                            client.clone(),
-                            url,
-                            cache_key,
-                            headers.clone(),
-                        ));
-                    }
-
-                    for (cache_key, bytes) in join_all(fetches).await.into_iter().flatten() {
-                        cache.set(cache_key, bytes).await;
-                    }
-                } else {
-                    // Queue is empty — wait for a wake signal or the inactivity deadline.
-                    //
-                    // tokio::Notify stores one pending notification: if prioritize() or
-                    // update() fires between pop_batch_with_headers returning empty and
-                    // notified().await being registered, notified() returns immediately
-                    // on the next poll rather than sleeping. No URLs are lost.
-                    let _ = timeout(Duration::from_secs(5), prefetcher.wake.notified()).await;
-                }
             }
+        });
+
+        self.schedule_window(&prefetcher).await;
+    }
+
+    async fn schedule_window(&self, prefetcher: &PlaylistPrefetcher) {
+        let window = prefetcher.prefetch_window(self.config.segments_ahead).await;
+        if window.urls.is_empty() {
+            return;
+        }
+        let headers = Arc::new(window.headers);
+        let ttl = window.live_window.unwrap_or(self.config.segment_cache_ttl);
+        for url in window.urls {
+            self.schedule_fetch(url, headers.clone(), ttl).await;
+        }
+    }
+
+    async fn schedule_fetch(
+        &self,
+        url: String,
+        headers: Arc<HashMap<String, String>>,
+        ttl: Duration,
+    ) {
+        if ttl.is_zero() {
+            return;
+        }
+        let cache_key = segment_cache_key(&url, &headers);
+        if self.cache.get(&cache_key).await.is_some() {
+            return;
+        }
+
+        let stream_manager = self.stream_manager.clone();
+        let cache = self.cache.clone();
+        let budget = self.in_flight_bytes.clone();
+        let url_for_fetch = url;
+        let headers_for_fetch = headers;
+        let key_for_fetch = cache_key.clone();
+        let fut = async move {
+            fetch_segment_bounded(
+                &stream_manager,
+                url_for_fetch,
+                headers_for_fetch,
+                &cache,
+                &key_for_fetch,
+                ttl,
+                &budget,
+            )
+            .await
+        }
+        .boxed()
+        .shared();
+        let task = fut.clone();
+
+        match self.in_flight.entry(cache_key.clone()) {
+            Entry::Occupied(_) => return,
+            Entry::Vacant(entry) => {
+                entry.insert(fut);
+            }
+        }
+
+        let in_flight = self.in_flight.clone();
+        tokio::spawn(async move {
+            let _ = task.await;
+            in_flight.remove(&cache_key);
         });
     }
 
     /// Notify the prefetcher that the player requested `segment_url`.
-    pub async fn on_segment_request(&self, playlist_url: &str, segment_url: &str) {
-        if let Some(entry) = self.prefetchers.get(playlist_url) {
-            entry.prioritize(segment_url).await;
+    ///
+    /// Enqueues the N segments AFTER `segment_url`, never the requested one.
+    pub async fn on_segment_request(
+        &self,
+        playlist_url: &str,
+        headers: &HashMap<String, String>,
+        segment_url: &str,
+    ) {
+        let Some(prefetcher) = self
+            .prefetchers
+            .get(&segment_cache_key(playlist_url, headers))
+            .map(|entry| entry.value().clone())
+        else {
+            return;
+        };
+        let window = prefetcher
+            .prefetch_window_after_request(segment_url, self.config.segments_ahead)
+            .await;
+        if window.urls.is_empty() {
+            return;
+        }
+        let headers = Arc::new(window.headers);
+        let ttl = window.live_window.unwrap_or(self.config.segment_cache_ttl);
+        for url in window.urls {
+            self.schedule_fetch(url, headers.clone(), ttl).await;
         }
     }
 
@@ -251,7 +481,32 @@ impl HlsPrebuffer {
         url: &str,
         headers: &HashMap<String, String>,
     ) -> Option<Bytes> {
-        self.cache.get(&segment_cache_key(url, headers)).await
+        self.get_cached_segment_with_meta(url, headers)
+            .await
+            .map(|segment| segment.bytes)
+    }
+
+    /// Retrieve a cached segment with its content type, waiting for an
+    /// in-flight prefetch of the same segment if there is one.
+    pub async fn get_cached_segment_with_meta(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Option<CachedSegment> {
+        let cache_key = segment_cache_key(url, headers);
+        if let Some(segment) = self.cache.get(&cache_key).await {
+            return Some(segment);
+        }
+        let in_flight = self
+            .in_flight
+            .get(&cache_key)
+            .map(|entry| entry.value().clone());
+        if let Some(fetch) = in_flight {
+            if let Ok(Ok(segment)) = timeout(IN_FLIGHT_WAIT, fetch).await {
+                return Some(segment);
+            }
+        }
+        self.cache.get(&cache_key).await
     }
 
     /// Number of active prefetchers.
@@ -267,7 +522,10 @@ impl HlsPrebuffer {
 
     #[cfg(test)]
     pub async fn queue_snapshot(&self, playlist_url: &str) -> Option<Vec<String>> {
-        let entry = self.prefetchers.get(playlist_url)?;
+        let entry = self
+            .prefetchers
+            .get(playlist_url)
+            .map(|entry| entry.value().clone())?;
         Some(entry.queue_snapshot().await)
     }
 }
@@ -298,45 +556,96 @@ pub fn segment_cache_key(url: &str, headers: &HashMap<String, String>) -> String
     composite
 }
 
-async fn fetch_segment(
-    client: reqwest::Client,
+async fn fetch_segment_bounded(
+    stream_manager: &StreamManager,
     url: String,
-    cache_key: String,
     headers: Arc<HashMap<String, String>>,
-) -> Option<(String, Bytes)> {
-    let mut req = client.get(&url);
+    cache: &SegmentCache,
+    cache_key: &str,
+    ttl: Duration,
+    budget: &Semaphore,
+) -> PrefetchResult {
+    let mut header_map = HeaderMap::new();
     for (k, v) in headers.iter() {
-        req = req.header(k.as_str(), v.as_str());
+        let bare = k.strip_prefix("h_").unwrap_or(k);
+        if bare.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+            header_map.insert(name, value);
+        }
     }
 
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::warn!("HLS prebuffer: failed to fetch {url}: {err}");
-            return None;
-        }
-    };
-    if !resp.status().is_success() {
-        tracing::warn!(
-            "HLS prebuffer: upstream returned {} for {url}",
-            resp.status()
-        );
-        return None;
+    let (status, response_headers, stream_opt) = stream_manager
+        .create_stream(url, header_map, false)
+        .await
+        .map_err(|_| ())?;
+    if !status.is_success() {
+        return Err(());
     }
-    let bytes = match resp.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!("HLS prebuffer: failed to read {url}: {err}");
-            return None;
-        }
+    let content_type = response_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let length = response_headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if length > MAX_CACHED_SEGMENT_BYTES {
+        return Err(());
+    }
+    let Some(stream) = stream_opt else {
+        return Err(());
     };
-    Some((cache_key, bytes))
+    let (body, _held) = timeout(
+        SEGMENT_READ_TIMEOUT,
+        read_capped_stream(stream, length, MAX_CACHED_SEGMENT_BYTES, budget),
+    )
+    .await
+    .map_err(|_| ())??;
+
+    let segment = CachedSegment {
+        bytes: Bytes::from(body),
+        content_type,
+        expires_at: Instant::now(),
+    };
+    cache.set(cache_key.to_string(), segment.clone(), ttl).await;
+    Ok(segment)
 }
 
-impl Default for HlsPrebuffer {
-    fn default() -> Self {
-        Self::new(PrebufferConfig::default())
+/// Read a body of `expected` bytes (0 = unknown), taking its bytes from
+/// `budget` for as long as the returned permit lives.
+async fn read_capped_stream<S>(
+    stream: S,
+    expected: usize,
+    limit: usize,
+    budget: &Semaphore,
+) -> Result<(Vec<u8>, SemaphorePermit<'_>), ()>
+where
+    S: futures::Stream<Item = Result<Bytes, AppError>>,
+{
+    futures::pin_mut!(stream);
+    let take = |bytes: usize| {
+        let bytes = u32::try_from(bytes).map_err(|_| ())?;
+        budget.try_acquire_many(bytes).map_err(|_| ())
+    };
+    let mut held = take(expected)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(expected);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ())?;
+        let size = buf.len().saturating_add(chunk.len());
+        if size > limit {
+            return Err(());
+        }
+        if size > held.num_permits() {
+            held.merge(take(size - held.num_permits())?);
+        }
+        buf.extend_from_slice(&chunk);
     }
+    // A grown buffer can hold twice its content.
+    buf.shrink_to_fit();
+    Ok((buf, held))
 }
 
 #[cfg(test)]
@@ -589,7 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_registration_replaces_queue_and_headers() {
+    async fn repeated_registration_replaces_the_queue_per_set_of_headers() {
         let prebuffer = HlsPrebuffer::new(test_config(0));
         let playlist = "http://example.test/live.m3u8";
         let mut first_headers = HashMap::new();
@@ -601,7 +910,7 @@ mod tests {
             .register_playlist(
                 playlist,
                 vec!["http://example.test/one.ts".to_string()],
-                first_headers,
+                first_headers.clone(),
             )
             .await;
         prebuffer
@@ -611,11 +920,15 @@ mod tests {
                     "http://example.test/two.ts".to_string(),
                     "http://example.test/three.ts".to_string(),
                 ],
-                second_headers,
+                first_headers.clone(),
             )
             .await;
 
-        let entry = prebuffer.prefetchers.get(playlist).unwrap();
+        let entry = prebuffer
+            .prefetchers
+            .get(&segment_cache_key(playlist, &first_headers))
+            .map(|entry| entry.value().clone())
+            .unwrap();
         let queue = entry.queue_snapshot().await;
         assert_eq!(
             queue,
@@ -626,8 +939,20 @@ mod tests {
         );
 
         let headers = entry.headers_snapshot().await;
-        assert_eq!(headers.get("referer").map(String::as_str), Some("second"));
+        assert_eq!(headers.get("referer").map(String::as_str), Some("first"));
         assert_eq!(prebuffer.worker_start_count(), 1);
+
+        // Another viewer's credentials must not replace the first viewer's.
+        prebuffer
+            .register_playlist(
+                playlist,
+                vec!["http://example.test/four.ts".to_string()],
+                second_headers,
+            )
+            .await;
+        assert_eq!(prebuffer.active_count(), 2);
+        let headers = entry.headers_snapshot().await;
+        assert_eq!(headers.get("referer").map(String::as_str), Some("first"));
     }
 
     #[tokio::test]
@@ -669,7 +994,12 @@ mod tests {
             .cache
             .set(
                 segment_cache_key(&cached_url, &HashMap::new()),
-                Bytes::from_static(b"already cached"),
+                CachedSegment {
+                    bytes: Bytes::from_static(b"already cached"),
+                    content_type: None,
+                    expires_at: Instant::now(),
+                },
+                Duration::from_secs(60),
             )
             .await;
 
@@ -734,7 +1064,12 @@ mod tests {
             .cache
             .set(
                 segment_cache_key(url, &first),
-                Bytes::from_static(b"first payload"),
+                CachedSegment {
+                    bytes: Bytes::from_static(b"first payload"),
+                    content_type: None,
+                    expires_at: Instant::now(),
+                },
+                Duration::from_secs(60),
             )
             .await;
 
@@ -746,27 +1081,210 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn segment_request_prioritizes_without_starting_worker() {
-        let prebuffer = HlsPrebuffer::new(test_config(0));
+    async fn segment_request_prefetches_next_segments_not_the_requested_one() {
+        let (base_url, _active, max_active) = start_test_server(Duration::from_millis(5)).await;
+        let prebuffer = HlsPrebuffer::new(test_config(2));
         let playlist = "http://example.test/live.m3u8";
+        let urls: Vec<String> = (0..5)
+            .map(|idx| format!("{base_url}/seg-{idx}.ts"))
+            .collect();
         prebuffer
-            .register_playlist(
-                playlist,
-                vec!["http://example.test/one.ts".to_string()],
+            .register_playlist(playlist, urls.clone(), HashMap::new())
+            .await;
+
+        // Initial prefetch covers the first two (before any segment request).
+        wait_for_cache(&prebuffer, &urls[0], &HashMap::new()).await;
+        wait_for_cache(&prebuffer, &urls[1], &HashMap::new()).await;
+
+        // Player asks for segment 1: prefetch 2 and 3 (never 1).
+        prebuffer
+            .on_segment_request(playlist, &HashMap::new(), &urls[1])
+            .await;
+        wait_for_cache(&prebuffer, &urls[2], &HashMap::new()).await;
+        wait_for_cache(&prebuffer, &urls[3], &HashMap::new()).await;
+        assert_eq!(
+            prebuffer
+                .get_cached_segment(&urls[4], &HashMap::new())
+                .await,
+            None
+        );
+        assert!(max_active.load(Ordering::SeqCst) <= 2);
+        assert_eq!(prebuffer.worker_start_count(), 1);
+    }
+
+    async fn upstream(
+        status: &'static str,
+        length: usize,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&vec![b'x'; length]).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (base, hits)
+    }
+
+    async fn settle(prebuffer: &HlsPrebuffer) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while !prebuffer.in_flight.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn register(prebuffer: &HlsPrebuffer, playlist: &str, urls: &[String]) {
+        prebuffer
+            .register_playlist(playlist, urls.to_vec(), HashMap::new())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn player_waits_for_the_in_flight_download() {
+        let (base, hits) = upstream("200 OK", 7, Duration::from_millis(200)).await;
+        let prebuffer = HlsPrebuffer::new(test_config(1));
+        let urls = vec![format!("{base}/a.ts")];
+        register(&prebuffer, "p", &urls).await;
+        register(&prebuffer, "p", &urls).await;
+        let bytes = prebuffer
+            .get_cached_segment(&urls[0], &HashMap::new())
+            .await;
+        assert_eq!(bytes.map(|b| b.len()), Some(7));
+        register(&prebuffer, "p", &urls).await;
+        settle(&prebuffer).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_segments_and_errors_are_not_cached() {
+        for (status, length) in [
+            ("200 OK", MAX_CACHED_SEGMENT_BYTES + 1),
+            ("404 Not Found", 3),
+            ("500 Internal Server Error", 3),
+        ] {
+            let (base, _) = upstream(status, length, Duration::ZERO).await;
+            let prebuffer = HlsPrebuffer::new(test_config(1));
+            let url = format!("{base}/a.ts");
+            register(&prebuffer, "p", std::slice::from_ref(&url)).await;
+            settle(&prebuffer).await;
+            assert_eq!(
+                prebuffer.get_cached_segment(&url, &HashMap::new()).await,
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_and_prefetcher_count_are_bounded() {
+        let cache = SegmentCache::new();
+        let body = Bytes::from(vec![0_u8; 30 * 1024 * 1024]);
+        for index in 0..5 {
+            let segment = CachedSegment {
+                bytes: body.clone(),
+                content_type: None,
+                expires_at: Instant::now(),
+            };
+            cache
+                .set(index.to_string(), segment, Duration::from_secs(60))
+                .await;
+        }
+        cache.inner.run_pending_tasks().await;
+        assert!(cache.inner.weighted_size() <= MAX_TOTAL_CACHE_BYTES);
+
+        let prebuffer = HlsPrebuffer::new(PrebufferConfig {
+            max_prefetchers: 2,
+            ..test_config(0)
+        });
+        for index in 0..5 {
+            register(&prebuffer, &index.to_string(), &[]).await;
+        }
+        assert_eq!(prebuffer.active_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn live_prefetch_starts_at_the_live_edge_and_expires_with_the_window() {
+        let (base, hits) = upstream("200 OK", 3, Duration::ZERO).await;
+        let prebuffer = HlsPrebuffer::new(test_config(1));
+        let urls: Vec<String> = (0..3).map(|i| format!("{base}/{i}.ts")).collect();
+        prebuffer
+            .register_playlist_with_meta(
+                "p",
+                urls.clone(),
                 HashMap::new(),
+                Some(Duration::from_millis(400)),
             )
             .await;
+        settle(&prebuffer).await;
+        assert!(prebuffer
+            .get_cached_segment(&urls[2], &HashMap::new())
+            .await
+            .is_some());
+        assert!(prebuffer
+            .get_cached_segment(&urls[0], &HashMap::new())
+            .await
+            .is_none());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(prebuffer
+            .get_cached_segment(&urls[2], &HashMap::new())
+            .await
+            .is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
 
-        prebuffer
-            .on_segment_request(playlist, "http://example.test/urgent.ts")
-            .await;
+    #[tokio::test]
+    async fn prefetch_goes_through_the_shared_stream_manager_proxy() {
+        let (proxy, hits) = upstream("200 OK", 3, Duration::ZERO).await;
+        let manager = StreamManager::new(ProxyConfig {
+            proxy_url: Some(proxy),
+            all_proxy: true,
+            ..default_proxy_config()
+        });
+        let prebuffer = HlsPrebuffer::new_with_stream_manager(test_config(1), manager);
+        let url = "http://segment.invalid/a.ts".to_string();
+        register(&prebuffer, "p", std::slice::from_ref(&url)).await;
+        settle(&prebuffer).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(prebuffer
+            .get_cached_segment(&url, &HashMap::new())
+            .await
+            .is_some());
+    }
 
-        let entry = prebuffer.prefetchers.get(playlist).unwrap();
-        let queue = entry.queue_snapshot().await;
-        assert_eq!(
-            queue.first().map(String::as_str),
-            Some("http://example.test/urgent.ts")
-        );
-        assert_eq!(prebuffer.worker_start_count(), 1);
+    #[tokio::test]
+    async fn no_map_guard_is_held_while_waiting_for_a_prefetcher() {
+        let prebuffer = HlsPrebuffer::new(test_config(0));
+        let no_headers = HashMap::new();
+        let key = segment_cache_key("p", &no_headers);
+        register(&prebuffer, "p", &[]).await;
+        let prefetcher = prebuffer.prefetchers.get(&key).unwrap().value().clone();
+        let state = prefetcher.state.lock().await;
+
+        // Both calls now park on the state lock; neither may keep the shard.
+        let refresh = register(&prebuffer, "p", &[]);
+        let request = prebuffer.on_segment_request("p", &no_headers, "a");
+        futures::pin_mut!(refresh, request);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        assert!(!prebuffer.prefetchers.try_get_mut(&key).is_locked());
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert!(!prebuffer.prefetchers.try_get_mut(&key).is_locked());
+
+        drop(state);
+        // The state lock is fair, so both have to be driven together.
+        futures::join!(refresh, request);
     }
 }

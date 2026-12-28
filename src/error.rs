@@ -52,6 +52,9 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("Serde JSON error: {0}")]
     SerdeJsonError(#[from] serde_json::Error),
 }
@@ -81,6 +84,9 @@ impl ResponseError for AppError {
             AppError::BadRequest(msg) => HttpResponse::BadRequest().json(json!({ "error": msg })),
             AppError::NotFound(msg) => HttpResponse::NotFound().json(json!({ "error": msg })),
             AppError::Forbidden(msg) => HttpResponse::Forbidden().json(json!({ "error": msg })),
+            AppError::PayloadTooLarge(msg) => {
+                HttpResponse::PayloadTooLarge().json(json!({ "error": msg }))
+            }
             AppError::SerdeJsonError(err) => {
                 HttpResponse::InternalServerError().json(json!({ "error": err.to_string() }))
             }

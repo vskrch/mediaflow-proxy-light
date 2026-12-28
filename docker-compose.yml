@@ -1,0 +1,26 @@
+# MediaFlow Proxy Light with Cloudflare WARP, built from this repository.
+#
+#   echo 'API_PASSWORD=choose-a-long-secret' > .env
+#   docker compose up -d --build
+#
+# All outbound traffic goes through WARP; if the tunnel is down, requests fail
+# instead of going direct. The first start registers a free WARP device, which
+# accepts Cloudflare's WARP terms. The identity is kept in the `warp` volume.
+# See docs/configuration/warp.md. Set WARP_ENABLED=false to run without WARP.
+services:
+  mediaflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.heroku
+    ports:
+      - "${HOST_PORT:-8888}:8888"
+    environment:
+      APP__AUTH__API_PASSWORD: ${API_PASSWORD:?set API_PASSWORD in .env}
+      APP__WARP__ENABLED: ${WARP_ENABLED:-true}
+      APP__WARP__STATE_DIR: /var/lib/warp
+    volumes:
+      - warp:/var/lib/warp
+    restart: unless-stopped
+
+volumes:
+  warp:

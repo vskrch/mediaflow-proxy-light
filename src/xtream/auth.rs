@@ -9,7 +9,6 @@
 //! The XC *password* field is passed through unchanged to the upstream server.
 
 use base64::{engine::general_purpose, Engine};
-use tracing::debug;
 
 use crate::error::{AppError, AppResult};
 
@@ -102,8 +101,6 @@ fn try_parse_base64_username(username: &str) -> Option<XcCredentials> {
     if !decoded_str.contains("://") || !decoded_str.contains(':') {
         return None;
     }
-
-    debug!("XC: decoded base64 username: {decoded_str}");
 
     // Split on `://` to isolate the protocol.
     let (proto, rest) = decoded_str.split_once("://")?;

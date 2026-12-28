@@ -1,13 +1,12 @@
 use async_trait::async_trait;
 use regex::Regex;
-use rquest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::time::Duration;
 
 use crate::extractor::base::{
-    build_chrome_client, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    headers_to_rquest, resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError,
+    ExtractorResult, RouteResolver,
 };
 
 const DOOD_UA: &str =
@@ -30,8 +29,6 @@ fn js_redirect_re() -> &'static Regex {
 
 pub struct DoodStreamExtractor {
     pub base: BaseExtractor,
-    /// rquest client with Chrome TLS/HTTP2 fingerprint — bypasses Cloudflare bot detection.
-    chrome_client: rquest::Client,
     /// Optional Byparr service URL for Cloudflare/Turnstile bypass.
     byparr_url: Option<String>,
     byparr_timeout: u64,
@@ -44,10 +41,22 @@ impl DoodStreamExtractor {
         byparr_url: Option<String>,
         byparr_timeout: u64,
     ) -> Self {
-        let chrome_client = build_chrome_client(proxy_url.as_deref());
+        Self::new_with_resolver(
+            request_headers,
+            RouteResolver::from_proxy_url(proxy_url),
+            byparr_url,
+            byparr_timeout,
+        )
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+        byparr_url: Option<String>,
+        byparr_timeout: u64,
+    ) -> Self {
         Self {
-            base: BaseExtractor::new(request_headers, proxy_url),
-            chrome_client,
+            base: BaseExtractor::with_resolver(request_headers, resolver),
             byparr_url,
             byparr_timeout,
         }
@@ -56,21 +65,21 @@ impl DoodStreamExtractor {
     async fn chrome_get(
         &self,
         url: &str,
-        headers: HeaderMap,
+        headers: rquest::header::HeaderMap,
     ) -> Result<(String, String), ExtractorError> {
-        let resp = self
-            .chrome_client
+        let client = self.base.chrome_client_for(url)?;
+        let resp = client
             .get(url)
             .headers(headers)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(ExtractorError::Http {
                 status,
-                message: format!("HTTP {status} from {url}"),
+                message: format!("HTTP {status}"),
             });
         }
 
@@ -78,7 +87,7 @@ impl DoodStreamExtractor {
         let text = resp
             .text()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
         Ok((text, final_url))
     }
 
@@ -94,15 +103,14 @@ impl DoodStreamExtractor {
             .as_str();
         let pass_url = format!("{base_url}{pass_path}");
 
-        let mut fetch_hm = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(ua) {
-            fetch_hm.insert(HeaderName::from_static("user-agent"), v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&format!("{base_url}/")) {
-            fetch_hm.insert(HeaderName::from_static("referer"), v);
-        }
+        let referer = format!("{base_url}/");
+        let defaults = HashMap::from([
+            ("user-agent".to_string(), ua.to_string()),
+            ("referer".to_string(), referer.clone()),
+        ]);
+        let fetch_hm = headers_to_rquest(&self.base.merged_headers(Some(&defaults)));
 
-        let (base_stream, _) = self.chrome_get(&pass_url, fetch_hm).await?;
+        let (base_stream, pass_final_url) = self.chrome_get(&pass_url, fetch_hm).await?;
         let base_stream = base_stream.trim().to_string();
 
         if base_stream.is_empty() || base_stream.contains("RELOAD") {
@@ -114,11 +122,11 @@ impl DoodStreamExtractor {
 
         // CloudFlare R2 storage URLs are self-contained — no salt/token needed.
         if base_stream.to_lowercase().contains("cloudflarestorage.") {
-            let mut result_headers = HashMap::new();
-            result_headers.insert("user-agent".to_string(), ua.to_string());
-            result_headers.insert("referer".to_string(), format!("{base_url}/"));
+            let result_headers = self
+                .base
+                .headers_with_defaults(&[("user-agent", ua), ("referer", referer.as_str())]);
             return Ok(ExtractorResult {
-                destination_url: base_stream,
+                destination_url: resolve_against(&pass_final_url, &base_stream),
                 request_headers: result_headers,
                 mediaflow_endpoint: "proxy_stream_endpoint",
             });
@@ -135,10 +143,11 @@ impl DoodStreamExtractor {
             .unwrap()
             .as_secs();
         let final_stream_url = format!("{base_stream}123456789?token={token}&expiry={now}");
+        let final_stream_url = resolve_against(&pass_final_url, &final_stream_url);
 
-        let mut result_headers = HashMap::new();
-        result_headers.insert("user-agent".to_string(), ua.to_string());
-        result_headers.insert("referer".to_string(), format!("{base_url}/"));
+        let result_headers = self
+            .base
+            .headers_with_defaults(&[("user-agent", ua), ("referer", referer.as_str())]);
 
         Ok(ExtractorResult {
             destination_url: final_stream_url,
@@ -152,25 +161,28 @@ impl DoodStreamExtractor {
         embed_url: &str,
         video_id: &str,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let byparr_endpoint = format!(
-            "{}/v1",
-            self.byparr_url.as_deref().unwrap().trim_end_matches('/')
-        );
+        let byparr_url = self
+            .byparr_url
+            .as_deref()
+            .ok_or_else(|| ExtractorError::extract("Doodstream: Byparr URL is not configured"))?;
+        let byparr_endpoint = format!("{}/v1", byparr_url.trim_end_matches('/'));
         let payload = serde_json::json!({
             "cmd": "request.get",
             "url": embed_url,
-            "maxTimeout": self.byparr_timeout * 1000,
+            "maxTimeout": self.byparr_timeout.saturating_mul(1000),
         });
 
-        let resp = self
+        // Byparr typically runs on the local network and must not be sent
+        // through the configured outbound proxy routes. WARP mode refuses it.
+        let client = self
             .base
-            .client
+            .build_direct_client(self.byparr_timeout.saturating_add(15))?;
+        let resp = client
             .post(&byparr_endpoint)
             .json(&payload)
-            .timeout(Duration::from_secs(self.byparr_timeout + 15))
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status != 200 {
@@ -237,18 +249,14 @@ impl DoodStreamExtractor {
                     .collect::<Vec<_>>()
                     .join("; ");
 
-                let mut hm = HeaderMap::new();
-                if let Ok(v) = HeaderValue::from_str(ua) {
-                    hm.insert(HeaderName::from_static("user-agent"), v);
-                }
-                if let Ok(v) = HeaderValue::from_str(&format!("https://{cf_domain}/")) {
-                    hm.insert(HeaderName::from_static("referer"), v);
-                }
+                let mut defaults = HashMap::from([
+                    ("user-agent".to_string(), ua.to_string()),
+                    ("referer".to_string(), format!("https://{cf_domain}/")),
+                ]);
                 if !cookie_header.is_empty() {
-                    if let Ok(v) = HeaderValue::from_str(&cookie_header) {
-                        hm.insert(HeaderName::from_static("cookie"), v);
-                    }
+                    defaults.insert("cookie".to_string(), cookie_header);
                 }
+                let hm = headers_to_rquest(&self.base.merged_headers(Some(&defaults)));
 
                 if let Ok((retry_html, retry_final)) = self.chrome_get(&retry_url, hm).await {
                     if retry_html.contains("pass_md5") {
@@ -271,31 +279,30 @@ impl DoodStreamExtractor {
         let embed_url = embed_url_from_raw(url, video_id);
         let origin_host = url_host(url);
 
-        let mut hm = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(DOOD_UA) {
-            hm.insert(HeaderName::from_static("user-agent"), v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&format!("https://{origin_host}/")) {
-            hm.insert(HeaderName::from_static("referer"), v);
-        }
+        let referer = format!("https://{origin_host}/");
+        let defaults = HashMap::from([
+            ("user-agent".to_string(), DOOD_UA.to_string()),
+            ("referer".to_string(), referer),
+        ]);
+        let hm = headers_to_rquest(&self.base.merged_headers(Some(&defaults)));
 
         let (mut html, mut final_url) = self.chrome_get(&embed_url, hm.clone()).await?;
 
         // Some pages embed a JS redirect instead of a real HTTP redirect.
         if let Some(cap) = js_redirect_re().captures(&html) {
-            let redirected_host = cap.get(1).unwrap().as_str();
-            let redirect_url = format!("https://{redirected_host}/e/{video_id}");
-            tracing::debug!("JS redirect detected → {}", redirect_url);
-            let mut hm2 = HeaderMap::new();
-            if let Ok(v) = HeaderValue::from_str(DOOD_UA) {
-                hm2.insert(HeaderName::from_static("user-agent"), v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&format!("https://{redirected_host}/")) {
-                hm2.insert(HeaderName::from_static("referer"), v);
-            }
-            if let Ok((h, u)) = self.chrome_get(&redirect_url, hm2).await {
-                html = h;
-                final_url = u;
+            if let Some(m) = cap.get(1) {
+                let redirected_host = m.as_str();
+                let redirect_url = format!("https://{redirected_host}/e/{video_id}");
+                tracing::debug!("JS redirect detected for host {}", redirected_host);
+                let defaults2 = HashMap::from([
+                    ("user-agent".to_string(), DOOD_UA.to_string()),
+                    ("referer".to_string(), format!("https://{redirected_host}/")),
+                ]);
+                let hm2 = headers_to_rquest(&self.base.merged_headers(Some(&defaults2)));
+                if let Ok((h, u)) = self.chrome_get(&redirect_url, hm2).await {
+                    html = h;
+                    final_url = u;
+                }
             }
         }
 
@@ -339,7 +346,13 @@ impl Extractor for DoodStreamExtractor {
         let embed_url = embed_url_from_raw(url, video_id);
 
         if self.byparr_url.is_some() {
-            return self.extract_via_byparr(&embed_url, video_id).await;
+            refuse_byparr_in_warp(crate::warp::is_enabled())?;
+            match self.extract_via_byparr(&embed_url, video_id).await {
+                Ok(result) => return Ok(result),
+                Err(_) => {
+                    tracing::warn!("Doodstream: Byparr failed; falling back to browser extraction");
+                }
+            }
         }
 
         self.extract_via_chrome(url, video_id).await
@@ -362,10 +375,158 @@ fn embed_url_from_raw(url: &str, video_id: &str) -> String {
     format!("https://{host}/e/{video_id}")
 }
 
+/// Byparr fetches pages from outside this process, bypassing WARP.
+fn refuse_byparr_in_warp(warp_enabled: bool) -> Result<(), ExtractorError> {
+    if warp_enabled {
+        return Err(ExtractorError::extract(
+            "Doodstream: Byparr is refused while WARP is enabled",
+        ));
+    }
+    Ok(())
+}
+
 fn base_from_url(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            };
+        }
+    }
     let stripped = url
         .trim_start_matches("http://")
         .trim_start_matches("https://");
     let host = stripped.split('/').next().unwrap_or("playmogo.com");
     format!("https://{host}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_server(
+        hits: Option<Arc<AtomicUsize>>,
+        handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits.clone();
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    if let Some(h) = hits {
+                        h.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Every page fetch must carry the caller's `h_*` headers.
+                    let caller = request.to_ascii_lowercase().contains("x-caller: yes");
+                    let (status, body) = if path.starts_with("/v1") || caller {
+                        handler(&path)
+                    } else {
+                        (403, "missing caller header".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[test]
+    fn e7_byparr_is_refused_in_warp_mode() {
+        assert!(refuse_byparr_in_warp(true).is_err());
+        assert!(refuse_byparr_in_warp(false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn e7_doodstream_byparr_uses_direct_client_and_falls_back() {
+        let byparr_hits = Arc::new(AtomicUsize::new(0));
+        let byparr = spawn_server(Some(Arc::clone(&byparr_hits)), |_| {
+            (500, "byparr down".to_string())
+        })
+        .await;
+        let page = spawn_server(None, |path| {
+            if path.starts_with("/pass_md5/") {
+                (200, "https://cdn.example/video/".to_string())
+            } else {
+                (
+                    200,
+                    r#"<script>var x="/pass_md5/xyz"; var q="?token=abc&expiry=";</script>"#
+                        .to_string(),
+                )
+            }
+        })
+        .await;
+        // Page is on localhost; Byparr is on 127.0.0.1 and has a broken
+        // outbound proxy route that must NOT be used for the Byparr call.
+        let page_url = page.replace("127.0.0.1", "localhost");
+        let byparr_url = byparr.clone();
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "all://127.0.0.1*".to_string(),
+            crate::config::ProxyRouteConfig {
+                proxy: true,
+                proxy_url: Some("http://127.0.0.1:1".to_string()),
+                verify_ssl: true,
+            },
+        );
+        let cfg = crate::config::ProxyConfig {
+            connect_timeout: 5,
+            buffer_size: 8192,
+            follow_redirects: true,
+            proxy_url: None,
+            all_proxy: false,
+            transport_routes: routes,
+            request_timeout_factor: 8,
+            max_concurrent_per_host: 0,
+            pool_idle_timeout: 5,
+            pool_max_idle_per_host: 5,
+            body_read_timeout: 5,
+        };
+        let resolver = RouteResolver::from_config(&cfg);
+        let extractor = DoodStreamExtractor::new_with_resolver(
+            HashMap::from([("X-Caller".to_string(), "yes".to_string())]),
+            resolver,
+            Some(byparr_url),
+            5,
+        );
+        let result = extractor
+            .extract(&format!("{page_url}/e/abc"), &ExtraParams::default())
+            .await
+            .expect("fallback browser path should succeed");
+        assert_eq!(
+            byparr_hits.load(Ordering::SeqCst),
+            1,
+            "Byparr must be called directly"
+        );
+        assert_eq!(result.mediaflow_endpoint, "proxy_stream_endpoint");
+    }
 }

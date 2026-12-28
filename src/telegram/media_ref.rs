@@ -1,7 +1,11 @@
 //! Telegram media URL parsing and Bot API file_id decoding.
 
 use base64::{engine::general_purpose, Engine};
-use regex::Regex;
+
+/// True when `dc_id` names a Telegram data centre grammers knows about.
+pub fn is_valid_dc_id(dc_id: i32) -> bool {
+    (1..=5).contains(&dc_id)
+}
 
 /// Decoded Bot API file_id structure.
 #[derive(Debug, Clone)]
@@ -32,24 +36,47 @@ pub enum TelegramChat {
 
 /// Parse a Telegram URL or file_id string into a `TelegramMediaRef` (legacy helper).
 pub fn parse_telegram_url(url: &str) -> Option<TelegramMediaRef> {
-    // t.me/c/{chat_id}/{msg_id}
-    let private_re = Regex::new(r"t\.me/c/(\d+)/(\d+)").unwrap();
-    if let Some(cap) = private_re.captures(url) {
-        let chat_id: i64 = cap[1].parse().ok()?;
-        let msg_id: i64 = cap[2].parse().ok()?;
-        return Some(TelegramMediaRef::Message {
-            chat: TelegramChat::Id(chat_id),
-            message_id: msg_id,
-        });
-    }
+    // Strip query/fragment before looking at path segments.
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = clean.to_ascii_lowercase();
+    let marker = ["t.me/", "telegram.me/"]
+        .iter()
+        .find_map(|m| lower.find(m).map(|i| (i, m.len())))
+        .map(|(i, len)| i + len);
 
-    // t.me/{username}/{msg_id}
-    let public_re = Regex::new(r"t\.me/([A-Za-z][A-Za-z0-9_]+)/(\d+)").unwrap();
-    if let Some(cap) = public_re.captures(url) {
-        let username = cap[1].to_string();
-        let msg_id: i64 = cap[2].parse().ok()?;
+    if let Some(start) = marker {
+        let rest = &clean[start..];
+        let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+
+        if segments[0].eq_ignore_ascii_case("c") {
+            // Private: t.me/c/{chat_id}/{msg_id} or forum t.me/c/{chat_id}/{topic}/{msg_id}.
+            let chat_id: i64 = segments.get(1)?.parse().ok()?;
+            let msg_id: i64 = last_numeric_segment(&segments[2..])?;
+            return Some(TelegramMediaRef::Message {
+                chat: TelegramChat::Id(chat_id),
+                message_id: msg_id,
+            });
+        }
+
+        // Public: t.me/{username}/{msg_id} or t.me/{username}/{topic}/{msg_id}.
+        let username = segments[0];
+        let valid_username = username
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && username.len() >= 2
+            && username
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_username {
+            return None;
+        }
+        let msg_id: i64 = last_numeric_segment(&segments[1..])?;
         return Some(TelegramMediaRef::Message {
-            chat: TelegramChat::Username(username),
+            chat: TelegramChat::Username(username.to_string()),
             message_id: msg_id,
         });
     }
@@ -60,6 +87,18 @@ pub fn parse_telegram_url(url: &str) -> Option<TelegramMediaRef> {
     }
 
     None
+}
+
+/// Return the last purely-numeric path segment as an i64.
+///
+/// Forum links carry a topic id before the message id, so the last numeric
+/// segment is always the message id.
+fn last_numeric_segment(segments: &[&str]) -> Option<i64> {
+    let last = segments.last()?;
+    if last.is_empty() || !last.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    last.parse().ok()
 }
 
 /// Decode a Bot API file_id into its components.
@@ -94,6 +133,9 @@ pub fn decode_file_id(file_id: &str) -> Option<DecodedFileId> {
         return None;
     }
     let dc_id = i32::from_le_bytes(data[pos..pos + 4].try_into().ok()?);
+    if !is_valid_dc_id(dc_id) {
+        return None;
+    }
     pos += 4;
 
     // Optional file_reference (TL byte-string)
@@ -205,6 +247,27 @@ mod tests {
     }
 
     #[test]
+    fn test_forum_links_use_last_message_id() {
+        let r = parse_telegram_url("https://t.me/c/1234567890/5/678?single");
+        assert!(matches!(
+            r,
+            Some(TelegramMediaRef::Message {
+                chat: TelegramChat::Id(1234567890),
+                message_id: 678
+            })
+        ));
+
+        let public = parse_telegram_url("https://t.me/someChannel/7/99");
+        assert!(matches!(
+            public,
+            Some(TelegramMediaRef::Message {
+                chat: TelegramChat::Username(ref name),
+                message_id: 99
+            }) if name == "someChannel"
+        ));
+    }
+
+    #[test]
     fn test_rle_decode_empty() {
         assert_eq!(rle_decode(&[]), Vec::<u8>::new());
     }
@@ -213,5 +276,57 @@ mod tests {
     fn test_rle_decode_run() {
         // \x00\x03 → three zero bytes
         assert_eq!(rle_decode(&[0x00, 0x03]), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn test_is_valid_dc_id() {
+        assert!(!is_valid_dc_id(0));
+        assert!(!is_valid_dc_id(6));
+        assert!(!is_valid_dc_id(99));
+        assert!(!is_valid_dc_id(-1));
+        for dc in 1..=5 {
+            assert!(is_valid_dc_id(dc));
+        }
+    }
+
+    fn encode_file_id(dc_id: i32) -> String {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0102_0304i32.to_le_bytes());
+        raw.extend_from_slice(&dc_id.to_le_bytes());
+        raw.extend_from_slice(&0x1111_1111_1111_1111i64.to_le_bytes());
+        raw.extend_from_slice(&0x2222_2222_2222_2222i64.to_le_bytes());
+
+        let mut rle = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == 0 {
+                let mut run = 0u8;
+                while i < raw.len() && raw[i] == 0 && run < u8::MAX {
+                    run += 1;
+                    i += 1;
+                }
+                rle.push(0);
+                rle.push(run);
+            } else {
+                rle.push(raw[i]);
+                i += 1;
+            }
+        }
+        general_purpose::URL_SAFE_NO_PAD.encode(rle)
+    }
+
+    #[test]
+    fn test_decode_file_id_dc_id_bounds() {
+        for dc in 1..=5 {
+            let decoded = decode_file_id(&encode_file_id(dc)).expect("valid dc should decode");
+            assert_eq!(decoded.dc_id, dc);
+        }
+        for dc in [0, 6, 99, -1] {
+            assert!(
+                decode_file_id(&encode_file_id(dc)).is_none(),
+                "dc {} must be rejected",
+                dc
+            );
+        }
     }
 }

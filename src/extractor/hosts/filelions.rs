@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 use crate::extractor::packed::unpack_packed_js;
 
@@ -23,7 +24,14 @@ pub struct FileLionsExtractor(pub BaseExtractor);
 
 impl FileLionsExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -38,7 +46,7 @@ impl Extractor for FileLionsExtractor {
         url: &str,
         _extra: &ExtraParams,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let (html, _) = self.0.get_text(url, None).await?;
+        let (html, final_url) = self.0.get_text(url, None).await?;
 
         let search_in = if html.contains("eval(function(p,a,c,k,e,d)") {
             unpack_packed_js(&html).unwrap_or_else(|| html.clone())
@@ -59,8 +67,8 @@ impl Extractor for FileLionsExtractor {
         let video_url =
             video_url.ok_or_else(|| ExtractorError::extract("FileLions: stream URL not found"))?;
 
-        let mut headers = self.0.base_headers.clone();
-        headers.insert("referer".to_string(), url.to_string());
+        let headers = self.0.headers_with_defaults(&[("referer", url)]);
+        let video_url = resolve_against(&final_url, &video_url);
 
         Ok(ExtractorResult {
             destination_url: video_url,

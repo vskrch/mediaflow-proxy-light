@@ -63,7 +63,7 @@ impl Mp4Parser {
         let saved = self.position;
         self.position = 0;
         let mut atoms = Vec::new();
-        while self.position + 8 <= self.data.len() {
+        while self.data.len().saturating_sub(self.position) >= 8 {
             match self.read_atom() {
                 Some(a) => atoms.push(a),
                 None => break,
@@ -76,7 +76,9 @@ impl Mp4Parser {
     /// Parse a single atom starting at `pos`, bounded by `end`.
     /// Returns `(atom, next_pos)` or `None` on failure.
     fn read_atom_at(&self, pos: usize, end: usize) -> Option<(Mp4Atom, usize)> {
-        if pos + 8 > end {
+        let end = end.min(self.data.len());
+        let remaining = end.checked_sub(pos)?;
+        if remaining < 8 {
             return None;
         }
         let raw_size = u32::from_be_bytes(self.data[pos..pos + 4].try_into().ok()?) as usize;
@@ -86,19 +88,20 @@ impl Mp4Parser {
 
         let size = if raw_size == 1 {
             // 64-bit extended size
-            if pos + 16 > end {
+            if remaining < 16 {
                 return None;
             }
             header_len = 16;
-            u64::from_be_bytes(self.data[pos + 8..pos + 16].try_into().ok()?) as usize
+            let ext_size = u64::from_be_bytes(self.data[pos + 8..pos + 16].try_into().ok()?);
+            usize::try_from(ext_size).ok()?
         } else if raw_size == 0 {
             // Atom extends to end of file
-            end - pos
+            remaining
         } else {
             raw_size
         };
 
-        if size < header_len || pos + size > end {
+        if size < header_len || size > remaining {
             return None;
         }
 
@@ -114,5 +117,24 @@ impl Mp4Parser {
     pub fn children_of(parent_data: &[u8]) -> Vec<Mp4Atom> {
         let mut parser = Mp4Parser::new(parent_data.to_vec());
         parser.list_atoms()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_atom_64bit_size_wrap() {
+        // A valid empty atom followed by a 64-bit box claiming to be usize::MAX
+        // bytes long: `pos + size` would wrap around zero.
+        let mut data = Mp4Atom::new(*b"free", Vec::new()).pack();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"mdat");
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+
+        let mut parser = Mp4Parser::new(data);
+        assert!(parser.read_atom().is_some());
+        assert!(parser.read_atom().is_none());
     }
 }

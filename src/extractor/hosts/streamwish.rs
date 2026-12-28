@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    RouteResolver,
 };
 use crate::extractor::packed::unpack_packed_js;
 
@@ -21,7 +22,14 @@ pub struct StreamWishExtractor(pub BaseExtractor);
 
 impl StreamWishExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -51,50 +59,37 @@ impl Extractor for StreamWishExtractor {
 
         // Check for iframe redirect.
         let (html, iframe_url) = if let Some(cap) = iframe_re().captures(&html) {
-            let iframe_src = resolve_url(&final_url, &cap[1]);
+            let iframe_src = resolve_against(&final_url, &cap[1]);
             let (inner, u) = self.0.get_text(&iframe_src, Some(h.clone())).await?;
             (inner, u)
         } else {
             (html, final_url)
         };
-        let _ = iframe_url;
 
         // Try to extract m3u8 directly.
         let final_url_str = if let Some(cap) = m3u8_re().captures(&html) {
-            cap[1].to_string()
+            resolve_against(&iframe_url, &cap[1])
         } else if html.contains("eval(function(p,a,c,k,e,d)") {
             let unpacked = unpack_packed_js(&html)
                 .ok_or_else(|| ExtractorError::extract("StreamWish: unpack failed"))?;
-            m3u8_re().captures(&unpacked).ok_or_else(|| {
+            let found = m3u8_re().captures(&unpacked).ok_or_else(|| {
                 ExtractorError::extract("StreamWish: m3u8 not found in unpacked JS")
-            })?[1]
-                .to_string()
+            })?;
+            resolve_against(&iframe_url, &found[1])
         } else {
             return Err(ExtractorError::extract("StreamWish: m3u8 not found"));
         };
 
         let parsed_referer = url.split('/').take(3).collect::<Vec<_>>().join("/");
-        let mut headers = self.0.base_headers.clone();
-        headers.insert("referer".to_string(), referer);
-        headers.insert("origin".to_string(), parsed_referer);
+        let headers = self.0.headers_with_defaults(&[
+            ("referer", referer.as_str()),
+            ("origin", parsed_referer.as_str()),
+        ]);
 
         Ok(ExtractorResult {
             destination_url: final_url_str,
             request_headers: headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })
-    }
-}
-
-fn resolve_url(base: &str, relative: &str) -> String {
-    if relative.starts_with("http") {
-        return relative.to_string();
-    }
-    let origin = base.split('/').take(3).collect::<Vec<_>>().join("/");
-    if relative.starts_with('/') {
-        format!("{origin}{relative}")
-    } else {
-        let dir = base.rsplitn(2, '/').last().unwrap_or(base);
-        format!("{dir}/{relative}")
     }
 }

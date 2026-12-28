@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    headers_to_reqwest, resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError,
+    ExtractorResult, RouteResolver,
 };
 
 const API_UA: &str = "okhttp/4.11.0";
@@ -17,7 +18,14 @@ pub struct VavooExtractor(pub BaseExtractor);
 
 impl VavooExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -32,7 +40,8 @@ impl Extractor for VavooExtractor {
         url: &str,
         _extra: &ExtraParams,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let unique_id = &Uuid::new_v4().to_string().replace('-', "")[..16];
+        let uuid = Uuid::new_v4().to_string().replace('-', "");
+        let unique_id: String = uuid.chars().take(16).collect();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -99,17 +108,26 @@ impl Extractor for VavooExtractor {
 
         // Note: no explicit accept-encoding header — reqwest handles gzip automatically
         // via the `gzip` Cargo feature on the reqwest dependency.
+        let ping_url = "https://www.lokke.app/api/app/ping";
+        let ping_defaults = HashMap::from([
+            ("user-agent".to_string(), API_UA.to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+            (
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+        ]);
         let auth_resp = self
             .0
-            .client
-            .post("https://www.lokke.app/api/app/ping")
-            .header("user-agent", API_UA)
-            .header("accept", "application/json")
-            .header("content-type", "application/json; charset=utf-8")
+            .reqwest_client_for(ping_url)?
+            .post(ping_url)
+            .headers(headers_to_reqwest(
+                &self.0.merged_headers(Some(&ping_defaults)),
+            ))
             .json(&ping_body)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let auth_data: serde_json::Value = auth_resp
             .json()
@@ -131,18 +149,27 @@ impl Extractor for VavooExtractor {
             "clientVersion": "3.0.2",
         });
 
+        let resolve_url = "https://vavoo.to/mediahubmx-resolve.json";
+        let resolve_defaults = HashMap::from([
+            ("user-agent".to_string(), RESOLVE_UA.to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+            (
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+            ("mediahubmx-signature".to_string(), signature.to_string()),
+        ]);
         let resolve_resp = self
             .0
-            .client
-            .post("https://vavoo.to/mediahubmx-resolve.json")
-            .header("user-agent", RESOLVE_UA)
-            .header("accept", "application/json")
-            .header("content-type", "application/json; charset=utf-8")
-            .header("mediahubmx-signature", signature)
+            .reqwest_client_for(resolve_url)?
+            .post(resolve_url)
+            .headers(headers_to_reqwest(
+                &self.0.merged_headers(Some(&resolve_defaults)),
+            ))
             .json(&resolve_body)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let resolve_data: serde_json::Value = resolve_resp
             .json()
@@ -166,14 +193,16 @@ impl Extractor for VavooExtractor {
             ))
         })?;
 
-        let mut headers = HashMap::new();
-        headers.insert(
-            "User-Agent".to_string(),
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36".to_string(),
-        );
-        headers.insert("Referer".to_string(), "https://vavoo.to".to_string());
-        headers.insert("Origin".to_string(), "https://vavoo.to".to_string());
-        headers.insert("X-EasyProxy-Disable-SSL".to_string(), "1".to_string());
+        let headers = self.0.headers_with_defaults(&[
+            (
+                "user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            ),
+            ("referer", "https://vavoo.to"),
+            ("origin", "https://vavoo.to"),
+            ("x-easyproxy-disable-ssl", "1"),
+        ]);
+        let final_url = resolve_against("https://vavoo.to/", &final_url);
 
         // If the resolved URL is an HLS manifest, route it through hls_manifest_proxy
         // so segment URLs inside the playlist get rewritten.  Raw TS streams go

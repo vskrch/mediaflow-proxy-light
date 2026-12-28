@@ -17,13 +17,12 @@
 
 use async_trait::async_trait;
 use regex::Regex;
-use rquest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    build_chrome_client, BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    headers_to_rquest, resolve_against, BaseExtractor, ExtraParams, Extractor, ExtractorError,
+    ExtractorResult, RouteResolver,
 };
 
 fn hash_re() -> &'static Regex {
@@ -36,58 +35,106 @@ fn prorcp_re() -> &'static Regex {
 }
 fn file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"file:\s*"(https://[^"]+)""#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"file:\s*"([^"]+)""#).unwrap())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VidFastTarget {
+    Movie(String),
+    Tv {
+        id: String,
+        season: String,
+        episode: String,
+    },
+}
+
+pub(crate) fn parse_target(url: &str) -> Result<VidFastTarget, ExtractorError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| ExtractorError::extract(format!("VidFast: invalid URL: {e}")))?;
+    let segments: Vec<&str> = parsed
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segments.as_slice() {
+        ["movie", id, ..] if !id.is_empty() => Ok(VidFastTarget::Movie((*id).to_string())),
+        ["tv", id, season, episode, ..]
+            if !id.is_empty() && !season.is_empty() && !episode.is_empty() =>
+        {
+            Ok(VidFastTarget::Tv {
+                id: (*id).to_string(),
+                season: (*season).to_string(),
+                episode: (*episode).to_string(),
+            })
+        }
+        _ => Err(ExtractorError::extract(format!(
+            "VidFast: cannot parse TMDB ID from URL: {url}"
+        ))),
+    }
+}
+
+pub(crate) fn ythd_embed_url(target: &VidFastTarget) -> String {
+    match target {
+        VidFastTarget::Movie(id) => format!("https://ythd.org/embed/{id}"),
+        VidFastTarget::Tv {
+            id,
+            season,
+            episode,
+        } => format!("https://ythd.org/embed/{id}/{season}/{episode}"),
+    }
 }
 
 pub struct VidFastExtractor {
     base: BaseExtractor,
-    chrome_client: rquest::Client,
 }
 
 impl VidFastExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        let chrome_client = build_chrome_client(proxy_url.as_deref());
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
         Self {
-            base: BaseExtractor::new(request_headers, proxy_url),
-            chrome_client,
+            base: BaseExtractor::with_resolver(request_headers, resolver),
         }
     }
 
-    fn make_headers(&self, extra: &[(&str, &str)]) -> HeaderMap {
-        let mut hm = HeaderMap::new();
-        for (k, v) in &self.base.base_headers {
-            if let (Ok(n), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                hm.insert(n, val);
-            }
-        }
-        for &(k, v) in extra {
-            if let (Ok(n), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                hm.insert(n, val);
-            }
-        }
-        hm
+    fn make_headers(&self, extra: &[(&str, &str)]) -> rquest::header::HeaderMap {
+        let defaults: HashMap<String, String> = extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        headers_to_rquest(&self.base.merged_headers(Some(&defaults)))
     }
 
-    async fn chrome_get(&self, url: &str, headers: HeaderMap) -> Result<String, ExtractorError> {
-        let resp = self
-            .chrome_client
+    async fn chrome_get(
+        &self,
+        url: &str,
+        headers: rquest::header::HeaderMap,
+    ) -> Result<String, ExtractorError> {
+        let client = self.base.chrome_client_for(url)?;
+        let resp = client
             .get(url)
             .headers(headers)
             .send()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))?;
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))?;
 
         let status = resp.status().as_u16();
         if status >= 400 {
             return Err(ExtractorError::Http {
                 status,
-                message: format!("HTTP {status} from {url}"),
+                message: format!("HTTP {status}"),
             });
         }
 
         resp.text()
             .await
-            .map_err(|e| ExtractorError::Network(e.to_string()))
+            .map_err(|e| ExtractorError::Network(e.without_url().to_string()))
     }
 }
 
@@ -102,20 +149,8 @@ impl Extractor for VidFastExtractor {
         url: &str,
         _extra: &ExtraParams,
     ) -> Result<ExtractorResult, ExtractorError> {
-        let path = url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split_once('/'))
-            .map(|(_, p)| p)
-            .unwrap_or("");
-
-        let parts: Vec<&str> = path.trim_start_matches('/').splitn(3, '/').collect();
-        if parts.len() < 2 || parts[1].is_empty() {
-            return Err(ExtractorError::extract(format!(
-                "VidFast: cannot parse TMDB ID from URL: {url}"
-            )));
-        }
-        let tmdb_id = parts[1];
-        let ythd_url = format!("https://ythd.org/embed/{tmdb_id}");
+        let target = parse_target(url)?;
+        let ythd_url = ythd_embed_url(&target);
 
         let ythd_html = self.chrome_get(&ythd_url, self.make_headers(&[])).await?;
 
@@ -148,28 +183,46 @@ impl Extractor for VidFastExtractor {
             .ok_or_else(|| ExtractorError::extract("VidFast: Playerjs file URL not found"))?;
 
         let first_url = full_file.split(" or ").next().unwrap_or("").trim();
-        let stream_url = first_url.replace("{v1}", "cloudnestra.com");
+        let substituted = first_url.replace("{v1}", "cloudnestra.com");
+        let stream_url = resolve_against(&prorcp_url, &substituted);
 
         if !stream_url.starts_with("https://") {
+            let preview: String = stream_url.chars().take(120).collect();
             return Err(ExtractorError::extract(format!(
-                "VidFast: unexpected stream URL: {}",
-                &stream_url[..stream_url.len().min(120)]
+                "VidFast: unexpected stream URL: {preview}"
             )));
         }
 
-        let mut result_headers = HashMap::new();
-        if let Some(ua) = self.base.base_headers.get("user-agent") {
-            result_headers.insert("user-agent".to_string(), ua.clone());
-        }
-        result_headers.insert(
-            "referer".to_string(),
-            "https://cloudnestra.com/".to_string(),
-        );
+        let result_headers = self
+            .base
+            .headers_with_defaults(&[("referer", "https://cloudnestra.com/")]);
 
         Ok(ExtractorResult {
             destination_url: stream_url,
             request_headers: result_headers,
             mediaflow_endpoint: "hls_manifest_proxy",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e3_vidfast_tv_honours_season_and_episode() {
+        let target = parse_target("https://vidfast.pro/tv/1234/3/7").unwrap();
+        assert_eq!(
+            target,
+            VidFastTarget::Tv {
+                id: "1234".into(),
+                season: "3".into(),
+                episode: "7".into()
+            }
+        );
+        assert_eq!(ythd_embed_url(&target), "https://ythd.org/embed/1234/3/7");
+        let movie = parse_target("https://vidfast.pro/movie/987").unwrap();
+        assert_eq!(movie, VidFastTarget::Movie("987".into()));
+        assert_eq!(ythd_embed_url(&movie), "https://ythd.org/embed/987");
     }
 }

@@ -36,6 +36,10 @@ pub struct MpdDocument {
     #[serde(rename = "@publishTime", default)]
     pub publish_time: Option<String>,
 
+    /// Optional base URL at the MPD level (first element wins).
+    #[serde(rename = "BaseURL", default)]
+    pub base_url: Vec<BaseUrl>,
+
     #[serde(rename = "Period", default)]
     pub periods: Vec<Period>,
 }
@@ -56,6 +60,19 @@ pub struct Period {
     /// ISO 8601 duration for the period duration.
     #[serde(rename = "@duration", default)]
     pub duration: Option<String>,
+
+    /// Optional base URL at the Period level (first element wins).
+    #[serde(rename = "BaseURL", default)]
+    pub base_url: Vec<BaseUrl>,
+
+    #[serde(rename = "SegmentTemplate", default)]
+    pub segment_template: Option<SegmentTemplate>,
+
+    #[serde(rename = "SegmentList", default)]
+    pub segment_list: Option<SegmentList>,
+
+    #[serde(rename = "SegmentBase", default)]
+    pub segment_base: Option<SegmentBase>,
 
     #[serde(rename = "AdaptationSet", default)]
     pub adaptation_sets: Vec<AdaptationSet>,
@@ -100,11 +117,22 @@ pub struct AdaptationSet {
     #[serde(rename = "@audioSamplingRate", default)]
     pub audio_sampling_rate: Option<String>,
 
+    /// Optional base URL at the AdaptationSet level (first element wins).
+    #[serde(rename = "BaseURL", default)]
+    pub base_url: Vec<BaseUrl>,
+
+    /// Repeated AudioChannelConfiguration children are accepted; the first is used.
+    #[serde(rename = "AudioChannelConfiguration", default)]
+    pub audio_channel_config: Vec<AudioChannelConfiguration>,
+
     #[serde(rename = "SegmentTemplate", default)]
     pub segment_template: Option<SegmentTemplate>,
 
     #[serde(rename = "SegmentList", default)]
     pub segment_list: Option<SegmentList>,
+
+    #[serde(rename = "SegmentBase", default)]
+    pub segment_base: Option<SegmentBase>,
 
     #[serde(rename = "ContentProtection", default)]
     pub content_protection: Vec<ContentProtection>,
@@ -149,8 +177,9 @@ pub struct Representation {
     #[serde(rename = "@audioSamplingRate", default)]
     pub audio_sampling_rate: Option<String>,
 
+    /// Repeated AudioChannelConfiguration children are accepted; the first is used.
     #[serde(rename = "AudioChannelConfiguration", default)]
-    pub audio_channel_config: Option<AudioChannelConfiguration>,
+    pub audio_channel_config: Vec<AudioChannelConfiguration>,
 
     #[serde(rename = "SegmentTemplate", default)]
     pub segment_template: Option<SegmentTemplate>,
@@ -164,9 +193,9 @@ pub struct Representation {
     #[serde(rename = "ContentProtection", default)]
     pub content_protection: Vec<ContentProtection>,
 
-    /// A BaseURL inside a Representation (often a path prefix or full URL).
+    /// BaseURL inside a Representation (repeated allowed; first is used).
     #[serde(rename = "BaseURL", default)]
-    pub base_url: Option<BaseUrl>,
+    pub base_url: Vec<BaseUrl>,
 }
 
 // ---------------------------------------------------------------------------

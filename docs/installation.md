@@ -2,6 +2,8 @@
 
 ## Pre-built binaries
 
+Choose your own password. `changeme` and `your-password` are placeholders: the server does not use them and prints a random password for the run instead.
+
 Download the latest binary for your platform from the [Releases](https://github.com/mhdzumair/MediaFlow-Proxy-Light/releases) page.
 
 | Platform | Binary |
@@ -20,7 +22,7 @@ chmod +x mediaflow-proxy-light-linux-x86_64
 sudo mv mediaflow-proxy-light-linux-x86_64 /usr/local/bin/mediaflow-proxy-light
 
 # Start with a password
-APP__AUTH__API_PASSWORD=your-secure-password mediaflow-proxy-light
+APP__AUTH__API_PASSWORD=choose-a-long-secret mediaflow-proxy-light
 ```
 
 ### Windows
@@ -28,7 +30,7 @@ APP__AUTH__API_PASSWORD=your-secure-password mediaflow-proxy-light
 Download `mediaflow-proxy-light-windows-x86_64.exe`, rename it, and run:
 
 ```powershell
-$env:APP__AUTH__API_PASSWORD="your-secure-password"
+$env:APP__AUTH__API_PASSWORD="choose-a-long-secret"
 .\mediaflow-proxy-light.exe
 ```
 
@@ -45,7 +47,7 @@ docker run -d \
   -p 8888:8888 \
   -e APP__SERVER__HOST=0.0.0.0 \
   -e APP__SERVER__PORT=8888 \
-  -e APP__AUTH__API_PASSWORD=your-secure-password \
+  -e APP__AUTH__API_PASSWORD=choose-a-long-secret \
   --name mediaflow-proxy-light \
   --restart unless-stopped \
   ghcr.io/mhdzumair/mediaflow-proxy-light:latest
@@ -61,27 +63,7 @@ services:
       - "8888:8888"
     environment:
       APP__SERVER__HOST: "0.0.0.0"
-      APP__AUTH__API_PASSWORD: "your-secure-password"
-    restart: unless-stopped
-```
-
-### With Redis
-
-```yaml
-services:
-  mediaflow-proxy-light:
-    image: ghcr.io/mhdzumair/mediaflow-proxy-light:latest
-    ports:
-      - "8888:8888"
-    environment:
-      APP__AUTH__API_PASSWORD: "your-secure-password"
-      APP__REDIS__URL: "redis://redis:6379"
-    depends_on:
-      - redis
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
+      APP__AUTH__API_PASSWORD: "choose-a-long-secret"
     restart: unless-stopped
 ```
 
@@ -181,11 +163,9 @@ For Telegram MTProto streaming setup, see [Telegram proxy](usage/telegram.md).
 
 ### Prerequisites
 
-- Rust 1.84+
-- OpenSSL development libraries
-  - Ubuntu/Debian: `sudo apt install libssl-dev pkg-config`
-  - macOS: `brew install openssl`
-- FFmpeg (optional, required for transcoding feature)
+- A recent stable Rust toolchain (the Dockerfile uses 1.95)
+- For the `extractors` feature (default): cmake, ninja, perl, Python 3, Go, git, clang and libclang (BoringSSL build)
+- FFmpeg (only for the `transcode` feature)
 
 ```bash
 git clone https://github.com/mhdzumair/MediaFlow-Proxy-Light
@@ -196,15 +176,8 @@ cargo build --release
 CONFIG_PATH=./config-example.toml ./target/release/mediaflow-proxy-light
 ```
 
-### Build with all features
+### Build with transcoding
 
 ```bash
-cargo build --release --features "redis,transcode"
-```
-
-### Build the benchmark tool
-
-```bash
-cargo build --release --features benchmark --bin benchmark
-./target/release/benchmark --help
+cargo build --release --features transcode
 ```

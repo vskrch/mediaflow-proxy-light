@@ -21,8 +21,17 @@ extern "C" {
 #endif
 
 /* ---------------------------------------------------------------------------
- * Opaque handle to a running server instance.
+ * Opaque handle to a server instance.
  * Allocate with mediaflow_server_create(); free with mediaflow_server_destroy().
+ *
+ * Threading: every function may be called concurrently on the same handle,
+ * except mediaflow_server_destroy(), which must be the only call using it.
+ * start and stop on one handle run one at a time.
+ *
+ * The server serves the same routes as the standalone binary, for the features
+ * the library was built with. Other settings come from the APP__* environment
+ * variables (and CONFIG_PATH), as for the binary. Cloudflare WARP is not
+ * supported: with WARP enabled, start fails rather than send traffic outside it.
  * ------------------------------------------------------------------------- */
 typedef struct MediaflowServer MediaflowServer;
 
@@ -31,16 +40,16 @@ typedef struct MediaflowServer MediaflowServer;
  * All string pointers must remain valid until mediaflow_server_create() returns.
  * ------------------------------------------------------------------------- */
 typedef struct {
-    /** Bind address, e.g. "0.0.0.0" or "127.0.0.1". */
+    /** Bind address, e.g. "0.0.0.0" or "127.0.0.1". NULL means "127.0.0.1". */
     const char *host;
-    /** TCP port to listen on (e.g. 8888). */
+    /** TCP port to listen on (e.g. 8888). 0 lets the OS choose one. */
     uint16_t port;
-    /** API password. Pass NULL or "" to disable auth. */
+    /** API password. Pass NULL or "" to disable auth. The placeholders
+     *  "changeme" and "your-password" are refused by start. */
     const char *api_password;
-    /** Redis URL, e.g. "redis://localhost:6379". Pass NULL or "" to disable. */
+    /** Ignored: the library always uses its in-memory cache. */
     const char *redis_url;
-    /** JSON blob for additional config (transport_routes, etc.).
-     *  Pass NULL to use defaults. */
+    /** Reserved and ignored. Pass NULL. */
     const char *config_json;
 } MediaflowConfig;
 
@@ -58,7 +67,11 @@ typedef enum {
 
 /* ---------------------------------------------------------------------------
  * Log callback type.
- * Called from the server's background thread; must be thread-safe.
+ * Receives only the bridge's own lifecycle messages: listening, stopped, start
+ * or create failure, unexpected exit, and save/load errors. Request and server
+ * logs are not forwarded.
+ * May be called from any thread, one call at a time; it must not call any
+ * mediaflow_* function (it would deadlock).
  * `line`     — null-terminated log line (UTF-8).
  * `userdata` — opaque pointer passed to mediaflow_set_log_callback().
  * ------------------------------------------------------------------------- */
@@ -70,24 +83,33 @@ typedef void (*MediaflowLogCallback)(const char *line, void *userdata);
 
 /**
  * Create a new server handle with the given configuration.
- * Returns NULL on allocation failure. Does NOT start the server yet.
+ * Returns NULL if `config` is NULL or a string in it is not valid UTF-8.
+ * Does NOT start the server yet.
  */
 MediaflowServer *mediaflow_server_create(const MediaflowConfig *config);
 
 /**
  * Start the server (binds the port, spawns the Tokio runtime).
- * Non-blocking: returns once the server is listening, or on error.
+ * Returns once the server is listening, or on error:
+ *   MEDIAFLOW_ERR_ALREADY_RUNNING  the handle is already running
+ *   MEDIAFLOW_ERR_CONFIG           invalid configuration, placeholder password,
+ *                                  or WARP enabled
+ *   MEDIAFLOW_ERR_BIND             the address could not be bound
+ *   MEDIAFLOW_ERR_INTERNAL         the runtime or thread could not be created
  */
 MediaflowStatus mediaflow_server_start(MediaflowServer *server);
 
 /**
- * Gracefully stop the server and release the Tokio runtime.
+ * Stop the server and release the Tokio runtime. Blocks until the port is free,
+ * so the server can be started again at once. Requests in progress get about
+ * 2 seconds to finish before they are cut off.
+ * Returns MEDIAFLOW_ERR_NOT_RUNNING if the server is not running.
  */
 MediaflowStatus mediaflow_server_stop(MediaflowServer *server);
 
 /**
  * Free the server handle and all associated resources.
- * The server must be stopped before calling this (or stop is called automatically).
+ * A running server is stopped first, as by mediaflow_server_stop().
  */
 void mediaflow_server_destroy(MediaflowServer *server);
 
@@ -98,7 +120,8 @@ void mediaflow_server_destroy(MediaflowServer *server);
 /** Returns true if the server is currently accepting connections. */
 bool mediaflow_server_is_running(const MediaflowServer *server);
 
-/** Returns the actual port the server is bound to (useful if port 0 was used). */
+/** Returns the port the server is bound to (useful if port 0 was used),
+ *  or 0 if it is not running. */
 uint16_t mediaflow_server_port(const MediaflowServer *server);
 
 /* ---------------------------------------------------------------------------
@@ -106,9 +129,10 @@ uint16_t mediaflow_server_port(const MediaflowServer *server);
  * ------------------------------------------------------------------------- */
 
 /**
- * Register a callback to receive log lines from the server.
+ * Register a callback to receive the lifecycle messages described above.
  * Pass NULL to unregister. `userdata` is forwarded to every callback invocation.
- * Thread-safe: may be called before or after mediaflow_server_start().
+ * Thread-safe: may be called before or after mediaflow_server_start(). Once it
+ * returns, the previous callback and userdata are no longer used.
  */
 void mediaflow_set_log_callback(MediaflowLogCallback callback, void *userdata);
 
@@ -129,14 +153,18 @@ char *mediaflow_get_proxy_url(const MediaflowServer *server);
 void mediaflow_free_string(char *s);
 
 /**
- * Persist the current configuration to a file at `path` (TOML format).
+ * Write the handle's host, configured port and API password (in plain text) to
+ * `path` as JSON.
  * Returns MEDIAFLOW_OK on success.
  */
 MediaflowStatus mediaflow_save_config(const MediaflowServer *server, const char *path);
 
 /**
- * Load configuration from a TOML file at `path` into a stopped server.
- * Returns MEDIAFLOW_ERR_ALREADY_RUNNING if the server is running.
+ * Load a JSON file written by mediaflow_save_config() into a stopped server.
+ * Absent fields keep their values.
+ * Returns MEDIAFLOW_ERR_ALREADY_RUNNING if the server is running,
+ * MEDIAFLOW_ERR_CONFIG for invalid JSON or a port above 65535 (nothing is
+ * changed), and MEDIAFLOW_ERR_INTERNAL if the file cannot be read.
  */
 MediaflowStatus mediaflow_load_config(MediaflowServer *server, const char *path);
 

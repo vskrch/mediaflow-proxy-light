@@ -1,15 +1,16 @@
 name: Build & Push Docker to Heroku
 
+# Manual only: Heroku's acceptable use policy prohibits Internet proxy services,
+# so a push to main must never deploy there by itself.
 on:
   workflow_dispatch:
-    inputs:
-      release_version:
-        description: 'Upstream MediaFlow release tag for the binary'
-        required: false
-        default: '1.1.1'
-        type: string
-  push:
-    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   HEROKU_APP_NAME: agile-fjord-40325
@@ -19,10 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
-      - name: Resolve version
-        id: version
-        run: echo "VERSION=${{ github.event.inputs.release_version || '1.1.1' }}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -35,6 +32,7 @@ jobs:
           password: ${{ secrets.HEROKU_API_KEY }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -43,12 +41,24 @@ jobs:
           push: true
           tags: |
             registry.heroku.com/${{ env.HEROKU_APP_NAME }}/web:latest
-          build-args: |
-            RELEASE_VERSION=${{ steps.version.outputs.VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           provenance: false
           sbom: false
 
-      - name: Print release command
+      - name: Release image on Heroku
+        env:
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
         run: |
-          echo "Image pushed! To release on Heroku run:"
-          echo "  heroku container:release web --app ${{ env.HEROKU_APP_NAME }}"
+          set -euo pipefail
+          if [ -z "$IMAGE_ID" ]; then
+            echo "Build step did not produce an image id" >&2
+            exit 1
+          fi
+          curl --fail-with-body -sS -X PATCH \
+            "https://api.heroku.com/apps/${HEROKU_APP_NAME}/formation" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/vnd.heroku+json; version=3.docker-releases" \
+            -H "Authorization: Bearer ${HEROKU_API_KEY}" \
+            -d "{\"updates\":[{\"type\":\"web\",\"docker_image\":\"${IMAGE_ID}\"}]}"

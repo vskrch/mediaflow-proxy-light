@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::extractor::base::{
-    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult,
+    BaseExtractor, ExtraParams, Extractor, ExtractorError, ExtractorResult, RouteResolver,
 };
 
 fn id_re() -> &'static Regex {
@@ -18,7 +18,14 @@ pub struct StreamtapeExtractor(pub BaseExtractor);
 
 impl StreamtapeExtractor {
     pub fn new(request_headers: HashMap<String, String>, proxy_url: Option<String>) -> Self {
-        Self(BaseExtractor::new(request_headers, proxy_url))
+        Self::new_with_resolver(request_headers, RouteResolver::from_proxy_url(proxy_url))
+    }
+
+    pub fn new_with_resolver(
+        request_headers: HashMap<String, String>,
+        resolver: RouteResolver,
+    ) -> Self {
+        Self(BaseExtractor::with_resolver(request_headers, resolver))
     }
 }
 
@@ -52,8 +59,7 @@ impl Extractor for StreamtapeExtractor {
             ));
         }
 
-        let mut headers = self.0.base_headers.clone();
-        headers.insert("referer".to_string(), url.to_string());
+        let headers = self.0.headers_with_defaults(&[("referer", url)]);
 
         Ok(ExtractorResult {
             destination_url: final_url,
