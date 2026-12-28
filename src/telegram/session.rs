@@ -572,10 +572,8 @@ fn fresh_location_from_document(doc: &tl::types::Document) -> FreshFileLocation 
                     height = Some(v.h as u32);
                 }
             }
-            tl::enums::DocumentAttribute::Audio(a) => {
-                if duration.is_none() && a.duration >= 0 {
-                    duration = Some(a.duration as f64);
-                }
+            tl::enums::DocumentAttribute::Audio(a) if duration.is_none() && a.duration >= 0 => {
+                duration = Some(a.duration as f64);
             }
             _ => {}
         }

@@ -47,7 +47,7 @@ struct SpawnedTunnel {
 enum AttemptOutcome {
     Connected {
         probe: TraceInfo,
-        tunnel: SpawnedTunnel,
+        tunnel: Box<SpawnedTunnel>,
     },
     Failed {
         error: String,
@@ -325,7 +325,7 @@ async fn supervisor_loop(cfg: WarpConfig, prepared: PreparedWarp) {
                 let end = monitor_tunnel(
                     &cfg,
                     transport,
-                    tunnel,
+                    *tunnel,
                     &probe_client,
                     Arc::clone(&secrets),
                     probe,
@@ -908,11 +908,11 @@ async fn run_tunnel_attempt(
             StartupRace::Probed(Ok(probe)) => {
                 return AttemptOutcome::Connected {
                     probe,
-                    tunnel: SpawnedTunnel {
+                    tunnel: Box::new(SpawnedTunnel {
                         child,
                         last_lines,
                         pumps,
-                    },
+                    }),
                 };
             }
             StartupRace::Probed(Err(e)) => {
