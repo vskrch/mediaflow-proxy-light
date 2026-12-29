@@ -112,6 +112,247 @@ mediaflow-proxy-light
 
 ---
 
+## Deploy to a server
+
+These steps build this repository with [Cloudflare WARP](docs/configuration/warp.md):
+sites see a shared Cloudflare address instead of your server's. Registering a
+WARP device accepts Cloudflare's WARP terms.
+
+| | Oracle Cloud | AWS EC2 | Heroku |
+|---|---|---|---|
+| Server | `VM.Standard.A1.Flex`, 2 OCPUs, 12 GB | `t4g.small`, 2 vCPUs, 2 GB | Basic dyno, 0.5 GB |
+| Cost | Always Free | $100 credit for new accounts, then paid | $7 per month |
+| Data out | 10 TB per month free | 100 GB per month free, then charged per GB | 2 TB per month soft limit |
+| Streaming at 10 Mbps | About 2,200 hours per month | About 22 hours per month free | About 440 hours per month |
+| Your own domain | Needed | Needed | Not needed |
+| Proxies allowed? | Check the provider's terms | Check the provider's terms | **No, prohibited** |
+
+Provider limits and prices were checked in December 2026 and can change.
+Oracle is the best fit for video because of its data allowance.
+
+### Oracle Cloud
+
+1. In the Oracle Console, open **Compute → Instances → Create instance** and set:
+
+   | Setting | Value |
+   |---|---|
+   | Image | Ubuntu 24.04 (Arm / aarch64) |
+   | Shape | Ampere `VM.Standard.A1.Flex`, 2 OCPUs, 12 GB |
+   | Network | New VCN, public subnet, public IPv4 address on |
+   | SSH key | Upload your public key, or download the generated private key |
+
+   On "Out of host capacity", try another availability domain or try later.
+2. Open the instance's VNIC, then **IPv4 addresses → Edit**, and change the
+   public IP from ephemeral to **reserved**. Note the address.
+3. In the subnet's security list, allow these ingress rules only:
+
+   | TCP port | Source |
+   |---|---|
+   | 80 | `0.0.0.0/0` |
+   | 443 | `0.0.0.0/0` |
+   | 22 | Your own IP address, as `x.x.x.x/32` |
+
+4. Continue with [Start it on the server](#start-it-on-the-server-oracle-and-aws).
+
+Oracle can reclaim an Always Free server that stays idle for 7 days. See the
+[Oracle guide](docs/oracle-cloud.md#limits).
+
+### AWS EC2
+
+1. In the EC2 console, choose **Launch instance** and set:
+
+   | Setting | Value |
+   |---|---|
+   | Image | Ubuntu Server 24.04 LTS, **64-bit (Arm)** |
+   | Instance type | `t4g.small` |
+   | Key pair | Create one and download the `.pem` file |
+   | Auto-assign public IP | Enable |
+   | Storage | 30 GiB gp3 |
+
+2. In the same form, create a security group with these inbound rules only:
+
+   | TCP port | Source |
+   |---|---|
+   | 80 | Anywhere, `0.0.0.0/0` |
+   | 443 | Anywhere, `0.0.0.0/0` |
+   | 22 | My IP |
+
+3. Open **Elastic IPs → Allocate**, then **Actions → Associate** it with the
+   instance. Note the address. AWS charges $0.005 per hour for a public IPv4
+   address (about $3.60 per month).
+4. Open **Billing → Budgets** and create a monthly budget with an email alert.
+   Video uses up the 100 GB data allowance quickly.
+5. Connect, then add swap, because the build needs more than 2 GB of memory:
+
+   ```bash
+   chmod 400 key.pem
+   ssh -i key.pem ubuntu@YOUR_IP
+   ```
+
+   ```bash
+   sudo fallocate -l 6G /swapfile
+   sudo chmod 600 /swapfile
+   sudo mkswap /swapfile
+   sudo swapon /swapfile
+   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   ```
+
+6. Continue with [Start it on the server](#start-it-on-the-server-oracle-and-aws).
+
+On AWS's free plan, the account closes after 6 months or when the credit runs
+out, whichever comes first, unless you move to a paid plan.
+
+### Start it on the server (Oracle and AWS)
+
+1. At your DNS provider, add an `A` record such as `proxy.example.com` that
+   points to the server's address. On Cloudflare DNS, choose "DNS only". Wait
+   until this command, run on your own computer, prints that address:
+
+   ```bash
+   dig +short proxy.example.com
+   ```
+
+2. Connect to the server and install Docker:
+
+   ```bash
+   ssh -i /path/to/private_key ubuntu@YOUR_IP
+   ```
+
+   ```bash
+   sudo apt update && sudo apt install -y git curl
+   curl -fsSL https://get.docker.com | sudo sh
+   ```
+
+3. Start the proxy, with your own domain on the `DOMAIN` line:
+
+   ```bash
+   git clone https://github.com/vskrch/mediaflow-proxy-light.git
+   cd mediaflow-proxy-light
+   cat > .env <<END
+   API_PASSWORD=$(openssl rand -hex 24)
+   DOMAIN=proxy.example.com
+   COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
+   END
+   chmod 600 .env
+   sudo docker compose up -d --build
+   ```
+
+   The first build compiles everything, so it takes a while.
+4. Show the generated password and keep a copy:
+
+   ```bash
+   grep API_PASSWORD .env
+   ```
+
+5. Check it. The second answer should contain `"state":"connected"`:
+
+   ```bash
+   curl https://proxy.example.com/health
+   curl "https://proxy.example.com/warp/status?api_password=YOUR_PASSWORD"
+   ```
+
+| Problem | What to do |
+|---|---|
+| Certificate error or timeout | Run `sudo docker compose logs caddy`, then check the DNS record and ports 80 and 443 |
+| WARP is not connected | Run `sudo docker compose logs mediaflow` |
+| Build is killed (out of memory) | Check that `free -h` shows the swap, or use a larger instance |
+
+To update later, run this in the project folder:
+
+```bash
+git pull
+sudo docker compose up -d --build
+```
+
+### Heroku
+
+> **Warning:** Heroku's acceptable use policy (July 2025, section 6.A.XXI)
+> prohibits Internet proxy services, and using WARP does not change that.
+> Heroku may suspend the app or your account. Prefer Oracle or AWS.
+
+GitHub builds the image, so you do not need Docker. You need a Heroku account,
+your own fork of this repository, and the
+[Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli) and
+[GitHub CLI](https://cli.github.com/).
+
+1. Create the app, with your own app name in place of `YOUR_APP`. WARP stays off
+   until step 5:
+
+   ```bash
+   heroku login
+   heroku create YOUR_APP --stack container
+   heroku config:set -a YOUR_APP \
+     APP__AUTH__API_PASSWORD="$(openssl rand -hex 24)" \
+     APP__SERVER__WORKERS=1 \
+     APP__WARP__ENABLED=false
+   ```
+
+2. In your fork, set `HEROKU_APP_NAME` in `.github/workflows/heroku-deploy.yml`
+   to your app name, then commit and push it to `main`. On the fork's **Actions**
+   tab, enable workflows if GitHub asks.
+3. Create a Heroku token, then paste it when the second command asks for it:
+
+   ```bash
+   heroku authorizations:create -d github-deploy
+   gh secret set HEROKU_API_KEY -R YOUR_GITHUB_NAME/mediaflow-proxy-light
+   ```
+
+4. Build and release. When the run has finished, start the dyno:
+
+   ```bash
+   gh workflow run heroku-deploy.yml -R YOUR_GITHUB_NAME/mediaflow-proxy-light
+   heroku ps:scale web=1:basic -a YOUR_APP
+   ```
+
+5. Create one WARP identity and keep it. Without this, every dyno restart would
+   register a new device. Open a shell on Heroku:
+
+   ```bash
+   heroku run bash -a YOUR_APP
+   ```
+
+   In that shell, run these and copy the long line that the second one prints.
+   Treat it like a password. Then type `exit`:
+
+   ```bash
+   usque -c /tmp/warp.json register -a
+   base64 -w0 /tmp/warp.json; echo
+   ```
+
+   Back on your computer, turn WARP on:
+
+   ```bash
+   heroku config:set -a YOUR_APP \
+     APP__WARP__CONFIG="PASTE_THE_LINE" \
+     APP__WARP__ENABLED=true
+   ```
+
+6. Get the address and password, then check them. The last answer should contain
+   `"state":"connected"`:
+
+   ```bash
+   heroku info -a YOUR_APP    # the address is "Web URL"
+   heroku config:get APP__AUTH__API_PASSWORD -a YOUR_APP
+   curl https://YOUR_WEB_URL/health
+   curl "https://YOUR_WEB_URL/warp/status?api_password=YOUR_PASSWORD"
+   ```
+
+If something fails, run `heroku logs --tail -a YOUR_APP`. To update later, sync
+your fork and run the workflow again.
+
+### Use it in Stremio
+
+1. Open the configuration page of an addon that supports MediaFlow Proxy.
+2. Enter your `https://` address as the proxy URL and your API password as the
+   password.
+3. Install the link that the addon generates. It may contain your password, so do
+   not share it.
+
+Only links that the addon sends through the proxy use it; others still go direct.
+Some sites refuse WARP addresses.
+
+---
+
 ## Configuration
 
 Configuration is loaded from (in priority order): environment variables → TOML file → built-in defaults.
