@@ -21,6 +21,7 @@ target/
 #.idea/
 
 config.toml
+.env
 
 # MkDocs build output
 site/

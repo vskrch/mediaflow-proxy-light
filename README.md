@@ -152,7 +152,46 @@ Oracle is the best fit for video because of its data allowance.
    | 443 | `0.0.0.0/0` |
    | 22 | Your own IP address, as `x.x.x.x/32` |
 
-4. Continue with [Start it on the server](#start-it-on-the-server-oracle-and-aws).
+4. Continue with [Start it on the server](#start-it-on-the-server-oracle-and-aws),
+   or let the server install and update itself as below.
+
+**Automatic setup and updates.** In step 1, open **Advanced options →
+Management → Cloud-init script** and paste this, with your own domain:
+
+```bash
+#!/bin/bash
+curl -fsSL https://raw.githubusercontent.com/vskrch/mediaflow-proxy-light/main/deploy/setup.sh | DOMAIN=proxy.example.com bash
+```
+
+It installs Docker, starts the proxy and checks GitHub every hour. A new commit
+on `main` is deployed once its CI has passed, and the server returns to the
+previous version if the new one does not start. An update that changes the proxy
+interrupts running streams. The server runs whatever is on that `main` branch as
+root, so use your own fork if you do not control this one: change the address
+above and add `REPO=https://github.com/YOUR_GITHUB_NAME/mediaflow-proxy-light.git`
+before `bash`. CI must be enabled in the fork.
+
+Do step 3, connect with SSH and wait for "Done.":
+
+```bash
+sudo tail -f /var/log/cloud-init-output.log   # Ctrl+C to leave
+```
+
+If it stopped with an error instead, run the same `curl` line again with
+`sudo DOMAIN=` in place of `DOMAIN=`. Only after "Done.", do step 2, because
+changing the address earlier can break the downloads. Add the DNS `A` record,
+connect to the new address and run:
+
+```bash
+cd /opt/mediaflow-proxy-light
+sudo grep API_PASSWORD .env                   # keep a copy
+sudo docker compose restart caddy             # retry HTTPS now that DNS is set
+sudo journalctl -u mediaflow-update           # update history
+```
+
+To update right away, run `sudo systemctl start mediaflow-update`. Do not use the
+manual update commands below while automatic updates are on. To turn them off, run
+`sudo systemctl disable --now mediaflow-update.timer`.
 
 Oracle can reclaim an Always Free server that stays idle for 7 days. See the
 [Oracle guide](docs/oracle-cloud.md#limits).

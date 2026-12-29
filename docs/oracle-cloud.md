@@ -11,6 +11,10 @@ read in December 2026.
 | `VM.Standard.E2.1.Micro` | 1/8 OCPU, 1 GB, 50 Mbps | Too small to build the image |
 | Outbound data | 10 TB per month | About 2,200 hours at 10 Mbps |
 
+To have the server install the proxy and follow new versions by itself, see
+"Automatic setup and updates" in the
+[README](https://github.com/vskrch/mediaflow-proxy-light#oracle-cloud).
+
 ## 1. Create the server
 
 1. Create a `VM.Standard.A1.Flex` instance with 2 OCPUs, 12 GB and Ubuntu.
