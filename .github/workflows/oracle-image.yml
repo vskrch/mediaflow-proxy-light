@@ -1,0 +1,32 @@
+name: Oracle image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: docker build -f Dockerfile.heroku -t mediaflow-proxy-light-mediaflow .
+
+      - name: Check that it starts
+        run: |
+          docker run -d --name smoke -p 8888:8888 -e APP__WARP__ENABLED=false -e APP__AUTH__API_PASSWORD=ci-only mediaflow-proxy-light-mediaflow
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 2 http://localhost:8888/health || { docker logs smoke; exit 1; }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker save mediaflow-proxy-light-mediaflow | gzip > image.tar.gz
+          if gh release view oracle-amd64 >/dev/null; then
+            gh release delete oracle-amd64 --yes --cleanup-tag
+          fi
+          gh release create oracle-amd64 image.tar.gz --target "$GITHUB_SHA" --prerelease --title "Oracle amd64 image" --notes "Built from $GITHUB_SHA"

@@ -81,7 +81,8 @@ fn stop_signal() -> std::io::Result<impl std::future::Future<Output = bool>> {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Load config first so log_level from APP__LOG_LEVEL is available.
-    let mut config = Config::from_env().expect("Failed to load configuration");
+    let mut config = Config::from_env()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
     // RUST_LOG takes precedence; an empty RUST_LOG behaves as if unset.
     let log_filter =

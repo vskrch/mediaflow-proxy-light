@@ -360,6 +360,8 @@ fn mpd_cache_ttl_ms(bytes: &bytes::Bytes) -> u64 {
     }
 }
 
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
 /// Fetch an MPD document, cached by URL + request headers with per-kind TTL.
 async fn fetch_mpd_cached(
     sm: &StreamManager,
@@ -374,7 +376,7 @@ async fn fetch_mpd_cached(
         }
     }
     let (fetched, final_url) = sm
-        .fetch_bytes_with_final_url(url.to_string(), headers)
+        .fetch_manifest(url.to_string(), headers, MAX_MANIFEST_BYTES)
         .await
         .inspect_err(|_| {
             tracing::warn!("Failed to fetch MPD from {}", host_only(url));

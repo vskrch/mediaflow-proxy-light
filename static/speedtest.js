@@ -111,7 +111,7 @@ class MediaFlowSpeedTest {
         // Relabel the per-server field so users realise it's an override
         // rather than a second required field.
         document.querySelectorAll('.server-password').forEach(el => {
-            el.placeholder = 'Override password (blank = use main)';
+            el.placeholder = 'Password (local server inherits main)';
         });
 
         // Show placeholder CDN selection initially
@@ -166,7 +166,7 @@ class MediaFlowSpeedTest {
                     <div class="flex gap-2">
                         <input
                             type="password"
-                            placeholder="Override password (blank = use main)"
+                            placeholder="Password (local server inherits main)"
                             class="server-password flex-1 px-3 py-2 rounded-md border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
                         >
                         <button
@@ -249,25 +249,24 @@ class MediaFlowSpeedTest {
         // Collect server configurations
         this.servers = [];
         const serverInputs = document.querySelectorAll('.server-input');
-        // Fall back to the top "MediaFlow API Password" field when a server
-        // row's per-server override is blank — saves single-server users
-        // from having to type the password twice.
+        // An additional server must never inherit another origin's credentials.
         const mainPassword = (document.getElementById('currentApiPassword')?.value || '').trim();
+        const localOrigin = new URL(serverBaseUrl()).origin;
 
         serverInputs.forEach(input => {
             const url = input.querySelector('.server-url').value.trim();
             const name = input.querySelector('.server-name').value.trim();
             const override = input.querySelector('.server-password').value.trim();
-            const password = override || mainPassword;
-
             if (url) {
-                const baseName = name || new URL(url).host;
+                const target = new URL(url);
+                const password = override || (target.origin === localOrigin ? mainPassword : '');
+                const baseName = name || target.host;
                 let uniqueName = baseName;
                 for (let n = 2; this.servers.some(s => s.name === uniqueName); n++) {
                     uniqueName = `${baseName} (${n})`;
                 }
                 this.servers.push({
-                    url: url,
+                    url: target.href,
                     name: uniqueName,
                     api_password: password || null
                 });

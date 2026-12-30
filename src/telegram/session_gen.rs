@@ -44,11 +44,11 @@ const GC_INTERVAL_SECS: u64 = 30;
 // Pending-session store
 // ---------------------------------------------------------------------------
 
-struct PendingSession {
-    client: Arc<Client>,
+struct PendingSession<C = Arc<Client>, L = LoginToken> {
+    client: C,
     api_id: i32,
     api_hash: String,
-    login_token: Option<LoginToken>,
+    login_token: Option<L>,
     password_token: Option<PasswordToken>,
     created_at: Instant,
 }
@@ -310,10 +310,24 @@ pub async fn session_start_handler(req: web::Json<SessionStartRequest>) -> HttpR
 }
 
 pub async fn session_verify_handler(req: web::Json<SessionVerifyRequest>) -> HttpResponse {
+    verify_code(&req, pending_map(), async |client, token, code| {
+        client.sign_in(token, code).await?;
+        Ok(export_telethon_string(client))
+    })
+    .await
+}
+
+// Keep the RPC boundary injectable so retries exercise the real session store
+// and state transitions without a live Telegram connection.
+async fn verify_code<C, L>(
+    req: &SessionVerifyRequest,
+    sessions: &DashMap<String, PendingSession<C, L>>,
+    sign_in: impl AsyncFnOnce(&C, &L, &str) -> Result<Option<String>, SignInError>,
+) -> HttpResponse {
     // Take the pending session out so only one verify can run at a time per id.
-    let (_key, mut pending) = match pending_map().remove(&req.session_id) {
-        Some(p) => p,
-        None => {
+    let mut pending = match sessions.remove(&req.session_id) {
+        Some((_, p)) if !session_expired(p.created_at, Instant::now()) => p,
+        _ => {
             return not_found("Session not found or expired. Please start again.");
         }
     };
@@ -323,7 +337,7 @@ pub async fn session_verify_handler(req: web::Json<SessionVerifyRequest>) -> Htt
         None => {
             // Put the (now token-less) pending back so the user can submit
             // a 2FA password instead of being forced to restart.
-            pending_map().insert(req.session_id.clone(), pending);
+            sessions.insert(req.session_id.clone(), pending);
             return bad_request(
                 "No code to verify on this session. If 2FA is required, submit the password step instead.",
             );
@@ -332,19 +346,18 @@ pub async fn session_verify_handler(req: web::Json<SessionVerifyRequest>) -> Htt
 
     let sign_result = tokio::time::timeout(
         TELEGRAM_CALL_TIMEOUT,
-        pending.client.sign_in(&token, &req.code),
+        sign_in(&pending.client, &token, &req.code),
     )
     .await;
     match sign_result {
         Err(_) => {
             // Keep the login open; the user can retry the code.
             pending.login_token = Some(token);
-            pending.created_at = Instant::now();
-            pending_map().insert(req.session_id.clone(), pending);
+            sessions.insert(req.session_id.clone(), pending);
             friendly_rpc_error("Sign-in timed out", &"timeout")
         }
-        Ok(Ok(_user)) => {
-            let session_string = match export_telethon_string(&pending.client) {
+        Ok(Ok(exported)) => {
+            let session_string = match exported {
                 Some(s) => s,
                 None => return internal_error("Signed in but could not export session string"),
             };
@@ -366,7 +379,7 @@ pub async fn session_verify_handler(req: web::Json<SessionVerifyRequest>) -> Htt
             pending.password_token = Some(pwd_token);
             pending.created_at = Instant::now(); // reset TTL
             let session_id = req.session_id.clone();
-            pending_map().insert(session_id.clone(), pending);
+            sessions.insert(session_id.clone(), pending);
 
             // UI (static/url_generator.html line ~2986) switches on
             // `data.step === "2fa_required"` — keep the string exact.
@@ -382,13 +395,19 @@ pub async fn session_verify_handler(req: web::Json<SessionVerifyRequest>) -> Htt
             // Put the session back so the user can retry the code.
             pending.login_token = Some(token);
             pending.created_at = Instant::now();
-            pending_map().insert(req.session_id.clone(), pending);
+            sessions.insert(req.session_id.clone(), pending);
             bad_request("Invalid verification code")
         }
         Ok(Err(SignInError::SignUpRequired { .. })) => bad_request(
             "This phone number has no Telegram account. Sign up via the official app first.",
         ),
-        Ok(Err(e)) => friendly_rpc_error("Sign-in failed", &e),
+        Ok(Err(e)) => {
+            // A transport error or flood wait need not invalidate the code.
+            // Keep the original expiry so repeated RPC failures cannot extend it.
+            pending.login_token = Some(token);
+            sessions.insert(req.session_id.clone(), pending);
+            friendly_rpc_error("Sign-in failed", &e)
+        }
     }
 }
 
@@ -502,6 +521,46 @@ pub async fn session_cancel_handler(req: HttpRequest, body: web::Bytes) -> HttpR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transient_sign_in_failure_keeps_the_same_code_and_expiry() {
+        let req = SessionVerifyRequest {
+            session_id: "login".into(),
+            code: "12345".into(),
+        };
+        let created_at = Instant::now() - Duration::from_secs(30);
+        let sessions = DashMap::new();
+        sessions.insert(
+            req.session_id.clone(),
+            PendingSession {
+                client: (),
+                api_id: 1,
+                api_hash: String::new(),
+                login_token: Some(42),
+                password_token: None,
+                created_at,
+            },
+        );
+        let failed = verify_code(&req, &sessions, async |_, _, _| {
+            Err(SignInError::Other(
+                grammers_client::InvocationError::Dropped,
+            ))
+        })
+        .await;
+        assert_eq!(failed.status(), 400);
+        assert_eq!(
+            sessions.get(&req.session_id).unwrap().created_at,
+            created_at
+        );
+        let retried = verify_code(&req, &sessions, async |_, token, code| {
+            assert_eq!(*token, 42);
+            assert_eq!(code, "12345");
+            Ok(Some("fixture".into()))
+        })
+        .await;
+        assert_eq!(retried.status(), 200);
+        assert!(sessions.is_empty());
+    }
 
     #[test]
     fn test_cancel_accepts_query_or_body() {

@@ -2652,7 +2652,7 @@
         // XC Proxy functions
         function base64UrlEncode(str) {
             // Convert string to base64 and make it URL-safe
-            const base64 = btoa(str);
+            const base64 = btoa(Array.from(new TextEncoder().encode(str), byte => String.fromCharCode(byte)).join(''));
             // Remove padding and replace + with - and / with _
             return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
         }
@@ -2679,7 +2679,10 @@
             // Build the combined string: {provider_url}:{xc_username}:{api_password}
             // Then base64 encode the entire string
             let combinedString;
-            if (apiPassword) {
+            if (apiPassword && /^\d{1,5}$/.test(xcUsername)) {
+                // Keep short numeric usernames distinct from provider ports.
+                combinedString = 'v2:' + JSON.stringify([providerUrl.replace(/\/+$/, ''), xcUsername, apiPassword]);
+            } else if (apiPassword) {
                 combinedString = `${providerUrl}:${xcUsername}:${apiPassword}`;
             } else {
                 combinedString = `${providerUrl}:${xcUsername}`;

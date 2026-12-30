@@ -5,10 +5,9 @@
 //! `mpd_processor.py` / `mpd_utils.py`.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use tracing::warn;
 
 use crate::auth::encryption::{EncryptionHandler, ProxyData};
@@ -1220,7 +1219,8 @@ fn resolve_nominal_duration(segments: &[MpdSegment]) -> Option<u64> {
 /// sequence, discontinuity sequence).
 type LiveWindow = Vec<(String, u64, u64)>;
 
-static LIVE_WINDOWS: LazyLock<DashMap<String, (Instant, LiveWindow)>> = LazyLock::new(DashMap::new);
+type LiveWindows = HashMap<String, (Instant, LiveWindow)>;
+static LIVE_WINDOWS: LazyLock<Mutex<LiveWindows>> = LazyLock::new(Mutex::default);
 const MAX_LIVE_WINDOWS: usize = 1024;
 /// A stream nobody has refreshed for this long is forgotten.
 const LIVE_WINDOW_MAX_AGE: Duration = Duration::from_secs(600);
@@ -1248,10 +1248,12 @@ fn live_sequences(
     initial: u64,
     now: Instant,
 ) -> (u64, u64) {
-    LIVE_WINDOWS.retain(|_, (seen, _)| now.saturating_duration_since(*seen) < LIVE_WINDOW_MAX_AGE);
     let previous = LIVE_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&stream)
-        .map(|w| w.value().1.clone())
+        .filter(|(seen, _)| now.saturating_duration_since(*seen) < LIVE_WINDOW_MAX_AGE)
+        .map(|(_, window)| window.clone())
         .unwrap_or_default();
     let known: HashMap<&str, (u64, u64)> = previous
         .iter()
@@ -1297,10 +1299,21 @@ fn live_sequences(
         .first()
         .map(|(_, seq, disc)| (*seq, *disc))
         .unwrap_or((seq0, disc0));
-    if LIVE_WINDOWS.len() >= MAX_LIVE_WINDOWS && !LIVE_WINDOWS.contains_key(&stream) {
-        LIVE_WINDOWS.clear();
+    // Evict and insert atomically. A newer refresh may already have finished.
+    let mut windows = LIVE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if windows.get(&stream).is_some_and(|(seen, _)| *seen > now) {
+        return result;
     }
-    LIVE_WINDOWS.insert(stream, (now, window));
+    if windows.len() >= MAX_LIVE_WINDOWS && !windows.contains_key(&stream) {
+        if let Some(oldest) = windows
+            .iter()
+            .min_by_key(|(_, (seen, _))| *seen)
+            .map(|(key, _)| key.clone())
+        {
+            windows.remove(&oldest);
+        }
+    }
+    windows.insert(stream, (now, window));
     result
 }
 
@@ -2551,10 +2564,13 @@ mod tests {
             (9, 0),
             "forgotten once stale"
         );
+        let recent = start + Duration::from_secs(1);
+        assert_eq!(run("recent", 7, recent), (7, 0));
         for i in 0..MAX_LIVE_WINDOWS + 10 {
             run(&format!("cap-{i}"), 1, start);
         }
-        assert!(LIVE_WINDOWS.len() <= MAX_LIVE_WINDOWS);
+        assert_eq!(run("recent", 99, recent), (7, 0), "keep active streams");
+        assert!(LIVE_WINDOWS.lock().unwrap().len() <= MAX_LIVE_WINDOWS);
     }
 
     #[test]

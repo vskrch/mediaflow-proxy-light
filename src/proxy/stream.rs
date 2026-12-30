@@ -578,6 +578,40 @@ impl StreamManager {
         Ok((bytes, final_url))
     }
 
+    /// Read a manifest with a hard limit even if the origin omits Content-Length.
+    #[cfg(feature = "mpd")]
+    pub(crate) async fn fetch_manifest(
+        &self,
+        url: String,
+        headers: reqwest::header::HeaderMap,
+        limit: usize,
+    ) -> AppResult<(bytes::Bytes, String)> {
+        // Match the previous manifest fetch's permit lifetime: a slow body
+        // must not reserve the last host slot until the body timeout.
+        let mut response = self.make_request(url, headers).await?;
+        let final_url = response.url().to_string();
+        let too_large = || AppError::Upstream("MPD manifest too large".into());
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(too_large());
+        }
+        timeout(Duration::from_secs(self.config.body_read_timeout), async {
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| AppError::Proxy(format!("Failed to read MPD: {}", e.without_url())))?
+            {
+                if chunk.len() > limit - body.len() {
+                    return Err(too_large());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok((bytes::Bytes::from(body), final_url))
+        })
+        .await
+        .map_err(|_| AppError::Proxy("MPD body read timed out".into()))?
+    }
+
     pub async fn create_stream(
         &self,
         url: String,
@@ -834,6 +868,23 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[cfg(feature = "mpd")]
+    #[tokio::test]
+    async fn manifest_limit_applies_without_content_length_and_releases_slot() {
+        let base = spawn_upstream().await;
+        let manager = StreamManager::new(test_proxy_config(1));
+        let err = manager
+            .fetch_manifest(format!("{base}/endless"), HeaderMap::new(), 12)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"));
+        let (body, _) = manager
+            .fetch_manifest(format!("{base}/short"), HeaderMap::new(), 2)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ok");
     }
 
     #[tokio::test]

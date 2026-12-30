@@ -1,15 +1,15 @@
 # ---------------------------------------------------------------------------
 # GitHub Actions: CI for mediaflow-proxy-light
-# Runs tests on every push/PR.
+# Existing Oracle hosts poll this filename. Never attach push/PR jobs here.
 # ---------------------------------------------------------------------------
 
-name: CI
+name: Approve Oracle deployment
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   RUST_VERSION: 1.95.0
@@ -20,6 +20,8 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@v5
 
       - name: Install Rust

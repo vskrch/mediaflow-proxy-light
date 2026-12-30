@@ -1,5 +1,11 @@
 # MediaFlow Proxy Light ⚡️
 
+[![Oracle approval](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/ci.yml)
+[![Test](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/test.yml)
+[![Deploy docs](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/docs.yml)
+[![Oracle image](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/oracle-image.yml/badge.svg?branch=main)](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/oracle-image.yml)
+[![Release](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/release.yml/badge.svg)](https://github.com/vskrch/mediaflow-proxy-light/actions/workflows/release.yml)
+
 A high-performance streaming proxy written in Rust. A lightweight, drop-in-compatible reimplementation of [MediaFlow Proxy](https://github.com/mhdzumair/mediaflow-proxy), optimised for throughput and low latency.
 
 **[Full documentation](https://mhdzumair.github.io/mediaflow-proxy-light/)**  ·  **[Performance benchmarks](https://mhdzumair.github.io/mediaflow-proxy-light/benchmark/)**
@@ -163,13 +169,15 @@ Management → Cloud-init script** and paste this, with your own domain:
 curl -fsSL https://raw.githubusercontent.com/vskrch/mediaflow-proxy-light/main/deploy/setup.sh | DOMAIN=proxy.example.com bash
 ```
 
-It installs Docker, starts the proxy and checks GitHub every hour. A new commit
-on `main` is deployed once its CI has passed, and the server returns to the
+It installs Docker and starts the current `main` immediately. For later updates,
+choose **Actions → Approve Oracle deployment → Run workflow → main** on GitHub.
+The server checks hourly and deploys only if that exact `main` commit passed
+the manual workflow. A newer commit needs fresh approval. The server returns to the
 previous version if the new one does not start. An update that changes the proxy
 interrupts running streams. The server runs whatever is on that `main` branch as
 root, so use your own fork if you do not control this one: change the address
 above and add `REPO=https://github.com/YOUR_GITHUB_NAME/mediaflow-proxy-light.git`
-before `bash`. CI must be enabled in the fork.
+before `bash`. GitHub Actions must be enabled in the fork.
 
 Do step 3, connect with SSH and wait for "Done.":
 
@@ -189,8 +197,8 @@ sudo docker compose restart caddy             # retry HTTPS now that DNS is set
 sudo journalctl -u mediaflow-update           # update history
 ```
 
-To update right away, run `sudo systemctl start mediaflow-update`. Do not use the
-manual update commands below while automatic updates are on. To turn them off, run
+To check for approval right away, run `sudo systemctl start mediaflow-update`.
+The manual Git/Compose commands below bypass approval. To stop polling, run
 `sudo systemctl disable --now mediaflow-update.timer`.
 
 Oracle can reclaim an Always Free server that stays idle for 7 days. See the
@@ -594,6 +602,125 @@ BENCH_UPSTREAM="http://127.0.0.1:9997/test.bin" ./bench
 Full step-by-step guide: [`tools/benchmark/README.md`](tools/benchmark/README.md).
 Published measurements and the reqwest-vs-Go analysis:
 [`docs/benchmark.md`](docs/benchmark.md).
+
+---
+
+## Architecture
+
+Full request, caching, egress, and deployment flow (matching `docker-compose.yml` + `docker-compose.https.yml` and [`src/app.rs`](src/app.rs)).
+
+```mermaid
+flowchart TB
+    subgraph clients["Clients"]
+        stremio["Stremio Addons (e.g. MediaFusion)"]
+        players["IPTV Players / mpv / Channels DVR"]
+        browser["Browser (Web UI / Speedtest)"]
+    end
+
+    subgraph host["Server (Docker Compose · e.g. Oracle Cloud)"]
+        caddy["Caddy Reverse Proxy (:80 / :443 · auto TLS)"]
+        caddyVol[("Volume: caddy (/data)")]
+
+        subgraph app["mediaflow-proxy-light (:8888 · Actix-web)"]
+            mw["Middleware: Cors → Logger (redacted) → AuthMiddleware"]
+
+            subgraph routes["Routes (registration order)"]
+                util["/health · /metrics · /warp/status · /generate_url* · /base64/*"]
+                ui["/ · /speedtest · /playlist/* (rust-embed static/)"]
+                hlsMpd["/proxy/hls/* · /proxy/mpd/* (ClearKey DRM)"]
+                generic["/proxy/stream · /proxy/forward · /proxy/epg · /proxy/ip"]
+                ext["/extractor/* (rquest / BoringSSL)"]
+                extra["/proxy/telegram/* · /proxy/transcode/* · /proxy/acestream/*"]
+                xtream["Xtream catch-all (/player_api.php · /xmltv.php · /{u}/{p}/{id})"]
+            end
+
+            subgraph state["Shared AppState (one instance across workers)"]
+                cfg["Config (env → TOML → defaults)"]
+                sm["StreamManager (reqwest pool · transport routes)"]
+                caches["HlsPrebuffer · MPD LocalCache · EpgCache · AcestreamSessions · AppMetrics"]
+            end
+
+            subgraph warpMod["WARP Mode (APP__WARP__ENABLED=true)"]
+                gate["WARP Gate (loopback relay · fail-closed · max 1024)"]
+                sup["WARP Supervisor (health probe · auto-register / pinned)"]
+                usque["usque (userspace SOCKS5 · QUIC / HTTP2)"]
+            end
+        end
+
+        warpVol[("Volume: warp (/var/lib/warp)")]
+        updater["systemd mediaflow-update.timer (hourly deploy/update.sh)"]
+    end
+
+    subgraph upstream["Upstream & External"]
+        cf["Cloudflare WARP Edge (UDP/TCP 443)"]
+        origins["CDNs · Video Hosts · IPTV / EPG · Telegram"]
+        direct["Direct / proxy_url (when WARP=false)"]
+        localEng["Local Acestream / Byparr / ffmpeg (WARP=false only)"]
+        gh["GitHub Actions (manual approval on main)"]
+    end
+
+    stremio & players & browser -->|"HTTPS :443"| caddy
+    caddy --- caddyVol
+    caddy -->|"HTTP mediaflow:8888"| mw
+
+    mw --> util & ui & hlsMpd & generic & ext & extra & xtream
+    hlsMpd & generic & ext & extra & xtream --> state
+    util --> state
+    cfg -.-> sm & sup
+
+    sm -->|"SOCKS5 (when WARP=true)"| gate
+    gate -->|"only while Connected"| usque
+    sup -->|"probes & watches state"| usque
+    usque --- warpVol
+    usque -->|"QUIC or HTTP/2"| cf
+    cf --> origins
+
+    sm -.->|"when WARP=false"| direct
+    direct -.-> origins
+    extra -.-> localEng
+
+    updater -->|"checks approved commit"| gh
+    updater -->|"build, /health check, rollback"| app
+```
+
+> **iOS / FFI note:** The optional `ffi` library target reuses `AppState` and `build_app()` with the same routes and caches, but does not run the WARP supervisor.
+
+---
+
+## CI/CD & Deployment Pipeline
+
+Pushes and pull requests run tests. Deployment and publishing workflows require **Run workflow** in GitHub Actions. The hourly Oracle updater ([`deploy/update.sh`](deploy/update.sh)) checks for a successful manual run on the current `main` SHA and rolls back if `/health` fails. Check `/warp/status` separately for tunnel readiness.
+
+```mermaid
+flowchart LR
+    manual["Run workflow on main"] --> ci["Approve Oracle deployment (ci.yml)"]
+    pushMain["Push / PR to main"] --> test["Test (test.yml)"]
+    manual --> docs["Deploy docs (docs.yml)"]
+    manual --> oracleImg["Oracle image (oracle-image.yml)"]
+    manual -->|"existing release tag"| release["Release (release.yml)"]
+
+    ci -->|"cargo check + test"| ciGate["Success on main"]
+    ciGate -->|"polled hourly"| oracleHost["Oracle Cloud (deploy/update.sh)"]
+    oracleHost -->|"build & /health check"| live["MediaFlow + WARP + Caddy"]
+    oracleHost -->|"on failure"| rollback["Rollback to :previous"]
+
+    test --> lint["Lint & test (fmt, clippy, machete)"]
+    test --> android["Android arm64-v8a smoke"]
+    test --> ios["iOS aarch64 smoke"]
+
+    docs -->|"mkdocs build --strict"| pages["GitHub Pages"]
+    oracleImg -->|"docker build + /health smoke"| preRel["oracle-amd64 prerelease"]
+    release --> bins["Desktop · iOS · Android · GHCR"]
+```
+
+| Workflow | File | Trigger | What it does |
+|---|---|---|---|
+| **Approve Oracle deployment** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Manual on `main` | `cargo check --all-targets --all-features` and `cargo test --features transcode,redis,ffi` before approval |
+| **Test** | [`.github/workflows/test.yml`](.github/workflows/test.yml) | Push / PR to `main` | `rustfmt`, `clippy -D warnings`, release unit/auth/config tests, `cargo machete`, plus Android & iOS smoke builds |
+| **Deploy docs** | [`.github/workflows/docs.yml`](.github/workflows/docs.yml) | Manual | Builds MkDocs with `--strict` and publishes to GitHub Pages |
+| **Oracle image** | [`.github/workflows/oracle-image.yml`](.github/workflows/oracle-image.yml) | Manual | Builds `Dockerfile.heroku`, smoke-tests `/health`, publishes `image.tar.gz` as prerelease `oracle-amd64` |
+| **Release** | [`.github/workflows/release.yml`](.github/workflows/release.yml) | Manual; enter an existing release tag | Builds 5 desktop binaries, iOS xcframework, Android artifacts, multi-arch GHCR image, and release notes |
+| **Heroku (legacy)** | [`.github/workflows/heroku-deploy.yml`](.github/workflows/heroku-deploy.yml) | Manual (`workflow_dispatch`) | Kept for reference; not run automatically |
 
 ---
 

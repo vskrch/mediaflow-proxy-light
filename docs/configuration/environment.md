@@ -8,7 +8,7 @@ All settings can be configured via environment variables using the `APP__<SECTIO
 |---|---|---|
 | `APP__SERVER__HOST` | `127.0.0.1` | Bind address. Set to `0.0.0.0` to accept connections from all interfaces (required for Docker and remote access). |
 | `APP__SERVER__PORT` | `8888` | Listen port |
-| `APP__SERVER__WORKERS` | `4` | Number of worker threads |
+| `APP__SERVER__WORKERS` | `4` | Number of worker threads (minimum 1) |
 | `APP__SERVER__PATH` | *(none)* | Public URL path prefix for deployments served under a reverse-proxy subpath, e.g. `https://example.com/mediaflow`. Must start with `/` when set and should not end with `/`; the app normalizes a missing leading slash and strips trailing slashes. Example: `/mediaflow/prefix`. |
 
 ## Auth
@@ -71,6 +71,8 @@ Pattern format:
 | `APP__HLS__INACTIVITY_TIMEOUT` | `60` | Seconds before an idle prefetcher is evicted |
 
 ## DASH / MPD
+
+The proxy rejects MPD manifests over 16 MiB, including responses without a declared length. The shared manifest cache has a 64 MiB weight budget for keys and values and holds at most 200 entries.
 
 | Variable | Default | Description |
 |---|---|---|

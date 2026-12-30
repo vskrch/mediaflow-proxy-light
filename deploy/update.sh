@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys the newest commit on main once its CI has passed, and goes back to the
+# Deploys main only after a successful manual approval for its exact SHA, and goes back to the
 # previous version if the new one does not start. mediaflow-update.timer runs
 # this every hour; see deploy/setup.sh.
 set -euo pipefail
@@ -45,12 +45,19 @@ main() {
     repo=$(git remote get-url origin)
     repo=${repo#https://github.com/}
     repo=${repo%.git}
-    runs=$(curl -fsS "https://api.github.com/repos/$repo/actions/workflows/ci.yml/runs?head_sha=$new&status=success&per_page=1")
+    runs=$(curl -fsS "https://api.github.com/repos/$repo/actions/workflows/ci.yml/runs?head_sha=$new&event=workflow_dispatch&branch=main&status=success&per_page=1")
     if ! grep -Eq '"total_count": *[1-9]' <<< "$runs"; then
-        echo "CI has not passed for $new yet"
+        echo "No successful manual deployment approval for $new"
         exit 0
     fi
 
+    # Do not merge or roll back over operator changes. .env is gitignored.
+    local changes
+    changes=$(git status --porcelain)
+    if [ -n "$changes" ]; then
+        echo "Refusing deployment: checkout has local changes" >&2
+        exit 1
+    fi
     image=$(basename "$PWD")-mediaflow
     record "$old" "$deployed"
     # After an interrupted update the image may already be the new one; keep the
@@ -59,6 +66,12 @@ main() {
         docker tag "$image" "$image:previous"
     fi
     git merge -q --ff-only "$new"
+    # A local descendant of the approved commit also satisfies --ff-only.
+    changes=$(git status --porcelain)
+    if [ "$(git rev-parse HEAD)" != "$new" ] || [ -n "$changes" ]; then
+        echo "Refusing deployment: checkout does not match approved commit $new" >&2
+        exit 1
+    fi
 
     # A failed build leaves the running version alone.
     if docker compose build mediaflow && docker compose up -d && healthy; then

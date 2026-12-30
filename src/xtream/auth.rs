@@ -1,7 +1,7 @@
 //! Xtream Codes username parsing and API-password verification.
 //!
-//! Username encodes the upstream server URL (plus optional MediaFlow API password)
-//! in one of two formats:
+//! Username encodes the upstream server URL (plus optional MediaFlow API password).
+//! Ambiguous numeric names use a base64url-encoded `v2:` JSON tuple.
 //!
 //! **New format** — entire username is base64url of `{upstream_url}:{xc_username}[:{api_password}]`
 //! **Legacy format** — `{base64_upstream}:{xc_username}[:{api_password}]`
@@ -74,6 +74,14 @@ pub fn encode_username_token(
     api_password: Option<&str>,
 ) -> String {
     let upstream_clean = upstream_base.trim_end_matches('/');
+    // host:42:password is indistinguishable from host:port:username.
+    // Preserve the existing wire format for unambiguous credentials.
+    if let Some(password) = api_password.filter(|p| !p.is_empty()) {
+        if actual_username.len() <= 5 && actual_username.bytes().all(|b| b.is_ascii_digit()) {
+            let tuple = serde_json::json!([upstream_clean, actual_username, password]);
+            return general_purpose::URL_SAFE_NO_PAD.encode(format!("v2:{tuple}"));
+        }
+    }
     let combined = match api_password {
         Some(p) if !p.is_empty() => format!("{upstream_clean}:{actual_username}:{p}"),
         _ => format!("{upstream_clean}:{actual_username}"),
@@ -96,6 +104,20 @@ fn try_parse_base64_username(username: &str) -> Option<XcCredentials> {
 
     let decoded = general_purpose::STANDARD.decode(&padded).ok()?;
     let decoded_str = String::from_utf8(decoded).ok()?;
+    if let Some(tuple) = decoded_str.strip_prefix("v2:") {
+        let [base, actual_username, password]: [String; 3] = serde_json::from_str(tuple).ok()?;
+        if !(base.starts_with("http://") || base.starts_with("https://"))
+            || actual_username.is_empty()
+            || password.is_empty()
+        {
+            return None;
+        }
+        return Some(XcCredentials {
+            upstream_base: ensure_trailing_slash(base),
+            actual_username,
+            api_password: Some(password),
+        });
+    }
 
     // Must look like a URL.
     if !decoded_str.contains("://") || !decoded_str.contains(':') {

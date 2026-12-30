@@ -1077,6 +1077,11 @@ impl Config {
 
         let config = builder.build()?;
         let mut config: Self = config.try_deserialize()?;
+        if config.server.workers == 0 {
+            return Err(config::ConfigError::Message(
+                "server.workers must be greater than zero".into(),
+            ));
+        }
         config.server.path = normalize_server_path(&config.server.path)?;
         config.warp.probe_interval = config.warp.probe_interval.max(1);
         // WARP replaces every proxy setting with its own, so there is nothing

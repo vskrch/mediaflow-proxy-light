@@ -11,6 +11,31 @@ env:
   RUST_VERSION: 1.95.0
 
 jobs:
+  # Ordinary CI must not count as an Oracle deployment approval.
+  features:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-
+      - run: cargo check --all-targets --all-features
+      - run: cargo check --no-default-features --features mpd,tls-rustls
+      - run: cargo check --no-default-features --features xtream,tls-rustls
+      - run: cargo test --features transcode,redis,ffi
+      - run: node --test tests/web_ui.test.js
+      - run: bash tests/manual_deploy.sh
+
   # ---------------------------------------------------------------------------
   # Lint + test (desktop / server)
   # ---------------------------------------------------------------------------

@@ -17,6 +17,8 @@ The provider's address is part of the username, so the server needs no provider 
 
 The username is the URL-safe base64 (no padding) of `<provider_url>:<xc_username>:<api_password>`. Leave out `:<api_password>` only if authentication is off. The password is your provider password, passed through unchanged.
 
+If your username is one to five digits and authentication is enabled, regenerate it in the URL generator. These names can look like port numbers in the original format. The generator now encodes `v2:["https://provider.example","42","your-api-password"]` as URL-safe base64 without padding. Previously issued `host:port:username` tokens keep their original meaning.
+
 ```bash
 printf '%s' 'http://provider.example:8080:alice:choose-a-long-secret' | base64 | tr '+/' '-_' | tr -d '=\n'
 ```

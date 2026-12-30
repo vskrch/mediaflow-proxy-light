@@ -44,9 +44,9 @@ default = [
     "tls-rustls",
 ]
 hls = []
-mpd = []
+mpd = ["hls"] # Shared skip filtering and DASH-to-HLS playlists
 drm = []
-xtream = []
+xtream = ["hls"] # Playlist requests redirect to the HLS manifest route
 extractors = ["dep:rquest", "dep:rquest-util", "dep:scraper"]
 base64-url = []
 web-ui = ["dep:rust-embed", "dep:mime_guess"]

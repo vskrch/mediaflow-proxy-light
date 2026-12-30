@@ -15,6 +15,7 @@ ARG RELEASE_VERSION
 # triggered this build.  Alpine is used purely because it has the smallest
 # curl-containing image.
 FROM alpine:3.21 AS downloader
+ARG RELEASE_REPOSITORY=mhdzumair/MediaFlow-Proxy-Light
 ARG TARGETPLATFORM
 ARG RELEASE_VERSION
 
@@ -30,7 +31,7 @@ RUN case "$TARGETPLATFORM" in \
     echo "Downloading $BINARY_NAME for $TARGETPLATFORM (release: ${RELEASE_VERSION})" && \
     curl -fL --retry 3 --retry-delay 2 \
         -o mediaflow-proxy-light \
-        "https://github.com/mhdzumair/MediaFlow-Proxy-Light/releases/download/${RELEASE_VERSION}/${BINARY_NAME}" && \
+        "https://github.com/${RELEASE_REPOSITORY}/releases/download/${RELEASE_VERSION}/${BINARY_NAME}" && \
     chmod +x mediaflow-proxy-light
 
 # ── Runtime stage ──────────────────────────────────────────────────────────

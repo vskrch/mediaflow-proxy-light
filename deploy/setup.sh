@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the proxy with HTTPS, WARP and automatic updates on a fresh Ubuntu
+# Installs the proxy with HTTPS, WARP and manually approved updates on a fresh Ubuntu
 # server. Run as root, or paste into the server's cloud-init script:
 #
 #   #!/bin/bash

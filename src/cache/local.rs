@@ -21,6 +21,20 @@ impl LocalCache {
         Self { inner }
     }
 
+    /// Charge at least one slot per entry, even for tiny manifests.
+    pub fn with_byte_budget(max_entries: u64, max_bytes: u64, ttl: Duration) -> Self {
+        let slot = max_bytes / max_entries.max(1);
+        let inner = Cache::builder()
+            .max_capacity(max_bytes)
+            .weigher(move |key: &String, value: &Bytes| {
+                let bytes = key.len().saturating_add(value.len()) as u64;
+                bytes.max(slot).min(u32::MAX as u64) as u32
+            })
+            .time_to_live(ttl)
+            .build();
+        Self { inner }
+    }
+
     /// Store `value` under `key`.
     pub async fn set(&self, key: String, value: Bytes) {
         self.inner.insert(key, value).await;
@@ -49,6 +63,23 @@ impl LocalCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn weighted_cache_limits_large_and_small_entries() {
+        let cache = LocalCache::with_byte_budget(4, 100, Duration::from_secs(60));
+        for n in 0..10 {
+            cache.set(n.to_string(), Bytes::from(vec![0; 59])).await;
+        }
+        cache.inner.run_pending_tasks().await;
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.inner.weighted_size(), 60);
+        for n in 10..30 {
+            cache.set(n.to_string(), Bytes::new()).await;
+        }
+        cache.inner.run_pending_tasks().await;
+        assert!(cache.len() <= 4);
+        assert!(cache.inner.weighted_size() <= 100);
+    }
 
     #[tokio::test]
     async fn test_set_get() {

@@ -492,6 +492,18 @@ async fn c4_live_lists_only_available_segments() {
 }
 
 #[actix_web::test]
+async fn oversized_manifest_is_rejected_before_caching() {
+    let origin = Origin::start().await;
+    let proxy = Proxy::new();
+    origin.put("/large.mpd", vec![b' '; 16 * 1024 * 1024 + 1]);
+    let reply = proxy.manifest(&origin.url("/large.mpd"), "").await;
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert!(reply.body.contains("too large"), "{}", reply.body);
+    proxy.manifest(&origin.url("/large.mpd"), "").await;
+    assert_eq!(origin.hits("/large.mpd"), 2);
+}
+
+#[actix_web::test]
 async fn c4_manifest_cache_follows_update_period_and_headers() {
     let origin = Origin::start().await;
     let proxy = Proxy::new();

@@ -63,8 +63,9 @@ impl AppState {
         // playlist request (mpv opens one per audio/video track simultaneously).
         // 30-second TTL balances freshness for live streams with CDN request reduction.
         #[cfg(feature = "mpd")]
-        let mpd_bytes_cache = web::Data::new(cache::local::LocalCache::new(
+        let mpd_bytes_cache = web::Data::new(cache::local::LocalCache::with_byte_budget(
             200,
+            64 * 1024 * 1024,
             std::time::Duration::from_secs(30),
         ));
 

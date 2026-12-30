@@ -118,19 +118,21 @@ pub fn proxy_base_url(req: &HttpRequest, public_path: &str) -> String {
 // URL rewriting
 // ---------------------------------------------------------------------------
 
-/// Replace a URL origin, but not where it is only the start of a longer one
-/// (`http://tv.example` in `http://tv.example:8080` or `http://tv.example.org`).
-fn replace_origin(text: &str, origin: &str, with: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once(origin) {
-        let longer = after.starts_with(|c: char| c.is_ascii_alphanumeric() || ".:-_".contains(c));
-        out.push_str(before);
-        out.push_str(if longer { origin } else { with });
-        rest = after;
+fn rewrite_strings(value: &mut serde_json::Value, rewrite: &impl Fn(&mut String)) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                rewrite_strings(child, rewrite);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                rewrite_strings(child, rewrite);
+            }
+        }
+        serde_json::Value::String(text) => rewrite(text),
+        _ => {}
     }
-    out.push_str(rest);
-    out
 }
 
 /// Rewrite all upstream stream URLs in an XC API JSON response so that they
@@ -143,85 +145,43 @@ pub fn rewrite_urls_for_api(
     actual_username: &str,
     api_password: Option<&str>,
 ) -> String {
-    // Strip the trailing slash for origin matching.
-    let upstream_origin = upstream_base.trim_end_matches('/');
-
-    let encoded_username = encode_username_token(upstream_base, actual_username, api_password);
-
-    // Parse upstream origin for hostname-only fallback.
-    let upstream_host_only: Option<String> = {
-        if let Some(host_part) = upstream_origin.split("://").nth(1) {
-            // host_part may be  "host:port"
-            if let Some(host) = host_part.split(':').next() {
-                // Only relevant when there IS a non-standard port.
-                if host_part.contains(':') {
-                    let scheme = upstream_origin.split("://").next().unwrap_or("http");
-                    Some(format!("{scheme}://{host}"))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    let Ok(mut body) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_owned();
     };
-
-    let mut out = content.to_string();
-
-    // 1. Replace upstream origin → mediaflow_base in plain URLs.
-    out = replace_origin(&out, upstream_origin, mediaflow_base);
-
-    // 2. Replace escaped JSON variant (`\/` instead of `/`).
-    let escaped_upstream = upstream_origin.replace('/', "\\/");
-    let escaped_mediaflow = mediaflow_base.replace('/', "\\/");
-    out = replace_origin(&out, &escaped_upstream, &escaped_mediaflow);
-
-    // 3. Handle hostname-only variant (without non-standard port).
-    if let Some(ref host_only) = upstream_host_only {
-        out = replace_origin(&out, host_only, mediaflow_base);
-        let escaped_host_only = host_only.replace('/', "\\/");
-        out = replace_origin(&out, &escaped_host_only, &escaped_mediaflow);
+    let upstream_origin = upstream_base.trim_end_matches('/');
+    let encoded_username = encode_username_token(upstream_base, actual_username, api_password);
+    if let Some(username) = body.pointer_mut("/user_info/username") {
+        if username.as_str() == Some(actual_username) {
+            *username = serde_json::Value::String(encoded_username.clone());
+        }
     }
-
-    // 4. Replace the actual username with the encoded token in stream paths.
-    //    Patterns: /live/{user}/, /movie/{user}/, /series/{user}/, /{user}/ (short).
-    //    We do a simple string replacement of the username segment.
+    // Some panels omit their port in stream links.
+    let host_only = upstream_origin
+        .rsplit_once(':')
+        .filter(|(_, port)| port.parse::<u16>().is_ok())
+        .map(|(host, _)| host);
     let user_slash = format!("/{actual_username}/");
     let token_slash = format!("/{encoded_username}/");
-    out = out.replace(&user_slash, &token_slash);
-
-    // Escaped JSON variant.
-    let escaped_user_slash = format!("\\/{actual_username}\\/");
-    let escaped_token_slash = format!("\\/{encoded_username}\\/");
-    out = out.replace(&escaped_user_slash, &escaped_token_slash);
-
-    // `/hls/{token}/…` links name no user, so add the packed one: without it
-    // the request could neither be authenticated nor sent to the right panel.
-    for (hls, slash) in [
-        (format!("{mediaflow_base}/hls/"), "/"),
-        (format!("{escaped_mediaflow}\\/hls\\/"), "\\/"),
-    ] {
-        let mut parts = out.split(hls.as_str());
-        let mut linked = parts.next().unwrap_or_default().to_string();
-        for part in parts {
-            linked.push_str(&hls);
-            if !part.starts_with(&format!("{encoded_username}{slash}")) {
-                linked.push_str(&format!("{encoded_username}{slash}_panel{slash}"));
-            }
-            linked.push_str(part);
+    rewrite_strings(&mut body, &|text| {
+        let Some(path) = text
+            .strip_prefix(upstream_origin)
+            .or_else(|| text.strip_prefix(host_only?))
+        else {
+            return;
+        };
+        if !path.is_empty() && !path.starts_with(['/', '?', '#']) {
+            return;
         }
-        out = linked;
-    }
-
-    // 5. Rewrite `"username":"actual_username"` in user_info so that IPTV
-    //    players (e.g. Tivimate) use the token for subsequent API calls.
-    let old_username_field = format!(r#""username":"{}""#, actual_username);
-    let new_username_field = format!(r#""username":"{}""#, encoded_username);
-    out = out.replace(&old_username_field, &new_username_field);
-
-    out
+        let path = path.replacen(&user_slash, &token_slash, 1);
+        if let Some(panel) = path.strip_prefix("/hls/") {
+            if !panel.starts_with(&token_slash[1..]) {
+                *text = format!("{mediaflow_base}/hls/{encoded_username}/_panel/{panel}");
+                return;
+            }
+        }
+        *text = format!("{mediaflow_base}{path}");
+    });
+    body.to_string()
 }
 
 // ---------------------------------------------------------------------------
