@@ -1,9 +1,7 @@
 name: Oracle image
 
-# Builds the amd64 image for a small Oracle server, which cannot build it itself.
 on:
-  push:
-    branches: [ oracle-image ]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,5 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           docker save mediaflow-proxy-light-mediaflow | gzip > image.tar.gz
-          gh release delete oracle-amd64 --yes --cleanup-tag || true
-          gh release create oracle-amd64 image.tar.gz --target "main" --prerelease --title "Oracle amd64 image" --notes "Built from $GITHUB_SHA"
+          if gh release view oracle-amd64 >/dev/null; then
+            gh release delete oracle-amd64 --yes --cleanup-tag
+          fi
+          gh release create oracle-amd64 image.tar.gz --target "$GITHUB_SHA" --prerelease --title "Oracle amd64 image" --notes "Built from $GITHUB_SHA"
